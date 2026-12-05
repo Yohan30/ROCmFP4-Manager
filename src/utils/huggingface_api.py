@@ -32,7 +32,9 @@ class HuggingFaceAPI:
                 sort="downloads",
                 limit=limit,  # None = tous les résultats (pagination complète)
             )
-        except Exception as e:
+        except Exception:
+            # Hub injoignable / quota : la recherche renvoie une liste vide,
+            # l'appelant affiche « aucun résultat ».
             return []
 
         import requests
@@ -78,6 +80,7 @@ class HuggingFaceAPI:
                 "author": model_id.split("/")[0],
                 "downloads": getattr(model, "downloads", 0),
                 "is_rocmfp4": is_rocmfp4,
+                "gated": bool(getattr(model, "gated", False)),
                 "total_size": total_size,
                 "pipeline_tag": pipeline,
             })
@@ -86,7 +89,6 @@ class HuggingFaceAPI:
         results.sort(key=lambda r: (not r["is_rocmfp4"], -r["downloads"]))
 
         # Fetch sizes for top results only (max 10)
-        import concurrent.futures
         with concurrent.futures.ThreadPoolExecutor(max_workers=5) as executor:
             future_to_idx = {}
             for i, r in enumerate(results):

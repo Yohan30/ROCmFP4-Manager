@@ -5,14 +5,16 @@ from pathlib import Path
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGroupBox, QLabel,
     QPushButton, QCheckBox, QFileDialog, QLineEdit, QMessageBox,
-    QGridLayout, QComboBox, QSpinBox, QColorDialog
+    QGridLayout, QComboBox, QSpinBox, QColorDialog, QScrollArea, QFrame
 )
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 
 from src.utils.config import Config
+from src.utils.i18n import _
 from src.core.autostart import AutostartManager
+from src.ui.theme import apply_theme
 
 
 class SettingsTab(QWidget):
@@ -29,7 +31,20 @@ class SettingsTab(QWidget):
         self._loading = False
 
     def _setup_ui(self):
-        layout = QVBoxLayout(self)
+        # La colonne de réglages dépasse la hauteur de la fenêtre sur un
+        # écran 1080p : sans défilement, Qt comprime les groupes et les
+        # libellés se chevauchent.
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        content = QWidget()
+        scroll.setWidget(content)
+        outer.addWidget(scroll)
+
+        layout = QVBoxLayout(content)
         layout.setSpacing(12)
 
         # === Auto-démarrage ===
@@ -46,7 +61,7 @@ class SettingsTab(QWidget):
         boot_layout.addWidget(self.autostart_app_check)
 
         self.autostart_server_check = QCheckBox(
-            "Auto-start server with last used model"
+            "Auto-start instances that were running at close"
         )
         self.autostart_server_check.toggled.connect(self._on_setting_changed)
         boot_layout.addWidget(self.autostart_server_check)
@@ -61,12 +76,12 @@ class SettingsTab(QWidget):
         boot_layout.addWidget(self.service_status_label)
 
         service_btn_row = QHBoxLayout()
-        self.install_service_btn = QPushButton("Install as systemd service")
+        self.install_service_btn = QPushButton(_("settings_install_autostart"))
         self.install_service_btn.setMinimumHeight(32)
         self.install_service_btn.clicked.connect(self._install_service)
         service_btn_row.addWidget(self.install_service_btn)
 
-        self.uninstall_service_btn = QPushButton("Uninstall service")
+        self.uninstall_service_btn = QPushButton(_("settings_uninstall_autostart"))
         self.uninstall_service_btn.setMinimumHeight(32)
         self.uninstall_service_btn.clicked.connect(self._uninstall_service)
         service_btn_row.addWidget(self.uninstall_service_btn)
@@ -203,6 +218,19 @@ class SettingsTab(QWidget):
         self.gen_key_btn.clicked.connect(self._generate_api_key)
         srv_grid.addWidget(self.gen_key_btn, 1, 4)
 
+        srv_grid.addWidget(QLabel("Memory guard:"), 2, 0)
+        self.memory_guard_check = QCheckBox("Warn if free memory <")
+        self.memory_guard_check.setToolTip(
+            "Before starting an instance, warn if the system free memory\n"
+            "is below the threshold (the instance will NOT be started)."
+        )
+        srv_grid.addWidget(self.memory_guard_check, 2, 1)
+        self.memory_guard_mb_spin = QSpinBox()
+        self.memory_guard_mb_spin.setRange(512, 65536)
+        self.memory_guard_mb_spin.setSingleStep(512)
+        self.memory_guard_mb_spin.setSuffix(" MB")
+        srv_grid.addWidget(self.memory_guard_mb_spin, 2, 2)
+
         layout.addWidget(srv_group)
 
         # === À propos ===
@@ -226,6 +254,7 @@ class SettingsTab(QWidget):
         # === Boutons ===
         btn_layout = QHBoxLayout()
         self.save_btn = QPushButton("Save settings")
+        self.save_btn.setProperty("accent", True)
         self.save_btn.setMinimumHeight(38)
         self.save_btn.clicked.connect(self._save_settings)
         btn_layout.addWidget(self.save_btn)
@@ -273,10 +302,12 @@ class SettingsTab(QWidget):
         self.bg_color_btn.setStyleSheet(f"background-color: {bg}; border: 1px solid #888; border-radius: 3px;")
 
         # Serveur
-        self.port_spin.setValue(int(self.config.get("port", 1412)))
-        self.host_input.setText(self.config.get("host", "127.0.0.1"))
+        self.port_spin.setValue(int(self.config.instance_value("1", "port", 1412)))
+        self.host_input.setText(self.config.instance_value("1", "host", "127.0.0.1"))
         self.reasoning_combo.setCurrentText(self.config.get("reasoning_format", "deepseek"))
-        self.api_key_input.setText(self.config.get("api_key", ""))
+        self.api_key_input.setText(self.config.instance_value("1", "api_key", ""))
+        self.memory_guard_check.setChecked(self.config.get("memory_guard_enabled", True))
+        self.memory_guard_mb_spin.setValue(int(self.config.get("memory_guard_mb", 4096)))
 
         # Statut du service
         if self.autostart.is_app_autostart_enabled():
@@ -296,6 +327,13 @@ class SettingsTab(QWidget):
         self.config.set("reasoning_format", self.reasoning_combo.currentText())
         self.config.set("api_key", self.api_key_input.text())
         self.config.set("api_key_enabled", bool(self.api_key_input.text()))
+        self.config.set("memory_guard_enabled", self.memory_guard_check.isChecked())
+        self.config.set("memory_guard_mb", self.memory_guard_mb_spin.value())
+        # Synchroniser aussi l'instance 1 (les réglages serveur sont désormais par instance)
+        self.config.set_instance_value("1", "port", self.port_spin.value())
+        self.config.set_instance_value("1", "host", self.host_input.text())
+        self.config.set_instance_value("1", "api_key", self.api_key_input.text())
+        self.config.set_instance_value("1", "api_key_enabled", bool(self.api_key_input.text()))
         self.config.save()
         QMessageBox.information(self, "Settings", "Settings saved ✓")
 
@@ -407,10 +445,7 @@ class SettingsTab(QWidget):
         theme = self.theme_combo.itemData(index)
         self.config.set("theme", theme)
         self.config.save()
-        QMessageBox.information(
-            self, "Theme",
-            "Please restart the application for the theme change to take effect."
-        )
+        apply_theme(self.config)
 
     def _pick_accent_color(self):
         current = self.config.get("accent_color", "#e94560")
@@ -418,8 +453,9 @@ class SettingsTab(QWidget):
         if color.isValid():
             self.config.set("accent_color", color.name())
             self.config.save()
-            self.accent_color_btn.setStyleSheet(f"background-color: {color.name()}; border: 1px solid #888; border-radius: 3px;")
-            QMessageBox.information(self, "Color", "Restart the application to apply the new accent color.")
+            self.accent_color_btn.setStyleSheet(
+                f"background-color: {color.name()}; border: 1px solid #888; border-radius: 5px;")
+            apply_theme(self.config)
 
     def _pick_bg_color(self):
         current = self.config.get("bg_color", "#1a1a2e")
@@ -427,23 +463,24 @@ class SettingsTab(QWidget):
         if color.isValid():
             self.config.set("bg_color", color.name())
             self.config.save()
-            self.bg_color_btn.setStyleSheet(f"background-color: {color.name()}; border: 1px solid #888; border-radius: 3px;")
-            QMessageBox.information(self, "Color", "Restart the application to apply the new background color.")
+            self.bg_color_btn.setStyleSheet(
+                f"background-color: {color.name()}; border: 1px solid #888; border-radius: 5px;")
+            apply_theme(self.config)
 
     def _on_autostart_toggle(self, checked: bool):
         if checked:
             ok = self.autostart.enable_app_autostart()
             if ok:
-                self.service_status_label.setText("✅ Service d'auto-démarrage: actif")
+                self.service_status_label.setText("✅ " + _("settings_service_active"))
                 self.service_status_label.setStyleSheet("color: #34a853;")
             else:
                 QMessageBox.warning(self, "Error",
                                     "Cannot enable auto-start.\n"
-                                    "Check that systemd is available.")
+                                    "Check that ~/.config/autostart is writable.")
                 self.autostart_app_check.setChecked(False)
         else:
             self.autostart.disable_app_autostart()
-            self.service_status_label.setText("❌ Service d'auto-démarrage: inactif")
+            self.service_status_label.setText("❌ " + _("settings_service_inactive"))
             self.service_status_label.setStyleSheet("color: #ea4335;")
 
     def _on_setting_changed(self):
@@ -453,23 +490,30 @@ class SettingsTab(QWidget):
         self.config.save()
 
     def _install_service(self):
-        """Installe le service systemd utilisateur."""
+        """Active le lancement de l'application à l'ouverture de session."""
         ok = self.autostart.enable_app_autostart()
         if ok:
             self.autostart_app_check.setChecked(True)
-            self.service_status_label.setText("✅ Service installé et activé")
+            self.service_status_label.setText("✅ " + _("settings_service_active"))
             self.service_status_label.setStyleSheet("color: #34a853;")
-            QMessageBox.information(self, "Service", "Service systemd installé avec succès !\nL'application démarrera automatiquement au login.")
+            QMessageBox.information(
+                self, _("settings_autostart"),
+                "ROCmFP4 Manager démarrera à l'ouverture de ta session graphique\n"
+                "(entrée XDG : ~/.config/autostart/rocmfp4-manager.desktop)."
+            )
         else:
-            QMessageBox.warning(self, "Erreur", "Impossible d'installer le service.\nVérifiez que systemd est disponible.")
+            QMessageBox.warning(self, _("error"),
+                                "Impossible d'écrire l'entrée d'auto-démarrage\n"
+                                "(~/.config/autostart).")
 
     def _uninstall_service(self):
-        """Désinstalle le service systemd."""
+        """Désactive le lancement automatique de l'application."""
         self.autostart.disable_app_autostart()
         self.autostart_app_check.setChecked(False)
-        self.service_status_label.setText("❌ Service désinstallé")
+        self.service_status_label.setText("❌ " + _("settings_service_inactive"))
         self.service_status_label.setStyleSheet("color: #ea4335;")
-        QMessageBox.information(self, "Service", "Service systemd désinstallé.")
+        QMessageBox.information(self, _("settings_autostart"),
+                                "Auto-démarrage de l'application désactivé.")
 
     def _browse_models_path(self):
         path = QFileDialog.getExistingDirectory(

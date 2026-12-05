@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}ROCmFP4 Manager{% endblock %}</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+  <header class="topbar">
+    <nav class="tabs">
+      <a class="tab {% if active == 'server' %}active{% endif %}" href="/server">🖥️ Server</a>
+      <a class="tab {% if active == 'models' %}active{% endif %}" href="/models">📦 Models</a>
+      <a class="tab {% if active == 'config' %}active{% endif %}" href="/config">⚙️ Configuration</a>
+      <a class="tab {% if active == 'chat' %}active{% endif %}" href="/chat">💬 Chat</a>
+      <a class="tab {% if active == 'bench' %}active{% endif %}" href="/bench">⚡ Bench</a>
+      <a class="tab {% if active == 'settings' %}active{% endif %}" href="/settings">🔧 Settings</a>
+      <a class="tab {% if active == 'keys' %}active{% endif %}" href="/keys">🔑 API keys</a>
+    </nav>
+    <div class="topbar-right">
+      {% if auth_required %}<a class="link" href="/logout">Déconnexion</a>{% endif %}
+    </div>
+  </header>
+
+  <main class="page">
+    {% block content %}{% endblock %}
+  </main>
+
+  <footer class="statusbar">
+    <span id="status-text">Prêt</span>
+    <span id="status-meta"></span>
+  </footer>
+
+  <script src="/static/app.js"></script>
+  {% block scripts %}{% endblock %}
+</body>
+</html>

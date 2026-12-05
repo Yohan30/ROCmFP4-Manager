@@ -1,8 +1,7 @@
 """Icône et menu de la barre système."""
 
-from PySide6.QtWidgets import QSystemTrayIcon, QMenu, QMessageBox
+from PySide6.QtWidgets import QSystemTrayIcon, QMenu
 from PySide6.QtGui import QIcon, QAction, QPixmap
-from PySide6.QtCore import QCoreApplication
 from pathlib import Path
 
 
@@ -53,7 +52,6 @@ class SystemTray(QSystemTrayIcon):
         self.menu.addSeparator()
 
         # Actions
-        self._action_open_chat = self.menu.addAction("🌐 Open Chat")
         self._action_copy_api = self.menu.addAction("📋 Copy API URL")
         self._action_logs = self.menu.addAction("📄 View Logs")
 
@@ -100,10 +98,6 @@ class SystemTray(QSystemTrayIcon):
                 parent.show_window()
 
     # Propriétés pour connecter les signaux
-    @property
-    def action_open_chat(self):
-        return self._action_open_chat
-
     @property
     def action_copy_api(self):
         return self._action_copy_api

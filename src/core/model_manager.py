@@ -1,9 +1,6 @@
 """Gestion des modèles GGUF : téléchargement, liste, import LM Studio."""
 
-import json
-import os
 import shutil
-import subprocess
 import threading
 import time
 from pathlib import Path

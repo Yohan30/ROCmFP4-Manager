@@ -19,6 +19,10 @@ from socketserver import ThreadingMixIn
 from typing import Optional
 from urllib.parse import urlparse
 
+import base64
+import io
+import os
+
 import requests
 
 
@@ -41,6 +45,311 @@ def _gen_response_id() -> str:
 
 def _gen_item_id(prefix: str = "msg") -> str:
     return f"{prefix}_" + uuid.uuid4().hex + uuid.uuid4().hex[:8]
+
+
+# ---------------------------------------------------------------------------
+# Compression des images (vision)
+# ---------------------------------------------------------------------------
+
+# Paramètres de compression, configurés par l'adapter (config du serveur).
+# max_side <= 0 ou quality >= 100 → compression désactivée.
+_image_max_side = 1024
+_image_quality = 85
+
+
+def _set_image_compression(max_side: int, quality: int):
+    """Fixe les paramètres de compression des images (appelé par l'adapter)."""
+    global _image_max_side, _image_quality
+    _image_max_side = int(max_side)
+    _image_quality = int(quality)
+
+
+def _compress_image_url(url: str) -> str | None:
+    """Redimensionne + re-encode (JPEG) une image en data URI pour réduire
+    le nombre de tokens vision envoyés au modèle.
+
+    Renvoie la nouvelle data URI (JPEG) si l'image a été traitée,
+    ``None`` sinon (compression désactivée, URL non gérée, échec, ou
+    aucune réduction utile).
+    """
+    if _image_max_side <= 0 or _image_quality >= 100:
+        return None
+    if not url.startswith("data:image"):
+        return None  # URL distante / autre format : on ne touche pas
+    try:
+        from PIL import Image
+        b64 = url.split(",", 1)[1] if "," in url else ""
+        img = Image.open(io.BytesIO(base64.b64decode(b64)))
+        w, h = img.size
+        if max(w, h) <= _image_max_side and _image_quality >= 95:
+            return None  # rien à gagner
+        if max(w, h) > _image_max_side:
+            img.thumbnail((_image_max_side, _image_max_side), Image.LANCZOS)
+        if img.mode in ("RGBA", "P", "LA"):
+            img = img.convert("RGB")
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=_image_quality)
+        return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+    except Exception:
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Ré-extraction des images inlinées en base64 dans du texte
+# ---------------------------------------------------------------------------
+
+# data URI image : « data:image/png;base64,AAAA... »
+_DATA_URI_RE = re.compile(r"data:image/[A-Za-z0-9.+-]+;base64,[A-Za-z0-9+/=]+")
+
+
+def _split_text_on_data_uris(text: str) -> list:
+    """Découpe un texte autour des images base64 qu'il contient.
+
+    Renvoie une liste de parts Chat Completions (text / image_url alternés).
+    """
+    parts: list = []
+    pos = 0
+    for m in _DATA_URI_RE.finditer(text):
+        if m.start() > pos:
+            chunk = text[pos:m.start()]
+            if chunk.strip():
+                parts.append({"type": "text", "text": chunk})
+        parts.append({"type": "image_url", "image_url": {"url": m.group(0)}})
+        pos = m.end()
+    if pos < len(text):
+        chunk = text[pos:]
+        if chunk.strip():
+            parts.append({"type": "text", "text": chunk})
+    return parts
+
+
+# Certains clients (extension « oai-compatible-copilot » de VS Code) placent une
+# image reçue dans un *résultat d'outil* en la sérialisant avec JSON.stringify() :
+# le LanguageModelDataPart devient un tableau d'octets JSON, p. ex.
+#   {"data":{"0":137,"1":80,"2":78,...},"mimeType":"image/png"}
+# Le serveur tokenise alors ces octets comme du texte (≈100k tokens pour une
+# capture) au lieu de les encoder en vision (≈1k). On les reconvertit ici en
+# vraie data URI, transformée ensuite en partie « image_url ».
+_DATA_JSON_KEY_RE = re.compile(r'"data"\s*:\s*\{\s*"0"\s*:')
+_IMAGE_MAGIC = (
+    (b"\x89PNG\r\n\x1a\n", "image/png"),
+    (b"\xff\xd8\xff", "image/jpeg"),
+    (b"GIF87a", "image/gif"),
+    (b"GIF89a", "image/gif"),
+)
+_STRINGIFIED_IMAGE_MAX_BYTES = 8 * 1024 * 1024
+
+_UNPARSED_DUMP = os.path.join(
+    os.path.expanduser("~"), ".cache", "rocmfp4-manager", "vision-unparsed.log"
+)
+_UNPARSED_MIN_CHARS = 100_000
+
+
+def _bytes_json_to_data_uri(blob: str) -> str | None:
+    """Reconstruit une data URI image depuis ``{"0":137,"1":80,...}``."""
+    try:
+        obj = json.loads(blob)
+    except Exception:
+        return None
+    if not isinstance(obj, dict) or not obj:
+        return None
+    try:
+        data = bytes(int(obj[str(i)]) for i in range(len(obj)))
+    except Exception:
+        return None
+    for magic, mime in _IMAGE_MAGIC:
+        if data.startswith(magic):
+            return f"data:{mime};base64," + base64.b64encode(data).decode("ascii")
+    return None
+
+
+def _replace_stringified_images(text: str) -> tuple[str, int]:
+    """Remplace les images sérialisées en JSON d'octets par des data URI.
+
+    Renvoie ``(texte, nombre d'images reconstruites)``.
+    """
+    if _DATA_JSON_KEY_RE.search(text) is None:
+        return text, 0
+
+    out: list = []
+    pos = 0
+    rebuilt = 0
+    while True:
+        hit = _DATA_JSON_KEY_RE.search(text, pos)
+        if hit is None:
+            break
+        obj_start = text.rfind("{", max(0, hit.start() - 16), hit.start())
+        # Le tableau d'octets ne contient ni accolade imbriquée ni « } » dans une
+        # valeur : la première « } » le ferme, la suivante ferme l'objet englobant.
+        inner_start = text.find("{", hit.start())
+        inner_end = text.find("}", inner_start) if inner_start >= 0 else -1
+        obj_end = text.find("}", inner_end + 1) if inner_end >= 0 else -1
+        if (
+            obj_start < 0
+            or inner_end < 0
+            or obj_end < 0
+            or obj_end - obj_start > _STRINGIFIED_IMAGE_MAX_BYTES
+        ):
+            pos = hit.end()
+            continue
+        uri = _bytes_json_to_data_uri(text[inner_start : inner_end + 1])
+        if uri is None:
+            pos = hit.end()
+            continue
+        out.append(text[pos:obj_start])
+        out.append(uri)
+        pos = obj_end + 1
+        rebuilt += 1
+
+    if not rebuilt:
+        return text, 0
+    out.append(text[pos:])
+    return "".join(out), rebuilt
+
+
+def _hoist_content(content):
+    """Extrait les images inlinées d'un contenu (str ou liste de parts).
+
+    Traite les data URI base64 et les images sérialisées en JSON d'octets.
+    Renvoie ``(nouveau_contenu, nb_images_extraites)``.
+    """
+    if isinstance(content, str):
+        text, rebuilt = _replace_stringified_images(content)
+        if "data:image/" not in text:
+            return (text, 0) if rebuilt else (content, 0)
+        parts = _split_text_on_data_uris(text)
+        return parts, sum(1 for p in parts if p["type"] == "image_url")
+
+    if isinstance(content, list):
+        out, n = [], 0
+        for p in content:
+            if not isinstance(p, dict):
+                out.append(p)
+                continue
+            t = p.get("type")
+            if t == "image_url":
+                iu = p.get("image_url")
+                if isinstance(iu, str):  # image_url donnée directement (URL brute)
+                    out.append({"type": "image_url", "image_url": {"url": iu}})
+                    n += 1
+                else:
+                    out.append(p)
+            elif t in ("text", "input_text"):
+                txt = p.get("text", "")
+                rebuilt = 0
+                if isinstance(txt, str):
+                    txt, rebuilt = _replace_stringified_images(txt)
+                if isinstance(txt, str) and "data:image/" in txt:
+                    sub = _split_text_on_data_uris(txt)
+                    out.extend(sub)
+                    n += sum(1 for s in sub if s["type"] == "image_url")
+                elif rebuilt:
+                    new_part = dict(p)
+                    new_part["text"] = txt
+                    out.append(new_part)
+                else:
+                    out.append(p)
+            else:
+                out.append(p)
+        return out, n
+
+    return content, 0
+
+
+def _message_texts(content) -> list:
+    """Renvoie les textes d'un contenu de message Chat Completions."""
+    if isinstance(content, str):
+        return [content]
+    if isinstance(content, list):
+        return [
+            p["text"]
+            for p in content
+            if isinstance(p, dict) and isinstance(p.get("text"), str)
+        ]
+    return []
+
+
+def _dump_unparsed(index: int, role: str, content) -> None:
+    """Journalise l'en-tête d'un texte très long qui n'a pas pu être converti.
+
+    Diagnostic uniquement (format d'image inattendu chez un client) : le fichier
+    est écrasé au-delà de 512 Kio et ne contient que les 1200 premiers
+    caractères du message concerné.
+    """
+    for text in _message_texts(content):
+        if len(text) < _UNPARSED_MIN_CHARS:
+            continue
+        try:
+            os.makedirs(os.path.dirname(_UNPARSED_DUMP), exist_ok=True)
+            if (
+                os.path.exists(_UNPARSED_DUMP)
+                and os.path.getsize(_UNPARSED_DUMP) > 512 * 1024
+            ):
+                os.remove(_UNPARSED_DUMP)
+            with open(_UNPARSED_DUMP, "a", encoding="utf-8", errors="replace") as fh:
+                fh.write(
+                    f"\n--- msg#{index} ({role}) : {len(text)} caractères non convertis ---\n"
+                    f"{text[:1200]}\n"
+                )
+        except Exception:
+            pass
+        return
+
+
+def hoist_inline_images(body: dict) -> list:
+    """Transforme les images inlinées *dans du texte* en vraies parties
+    ``image_url`` (in-place sur ``body``).
+
+    Certains clients (agents VS Code, résultats d'outil renvoyant une capture)
+    envoient l'image à l'intérieur d'un champ texte, soit en data URI base64,
+    soit sérialisée en JSON d'octets : le serveur la tokenise alors comme des
+    mots (≈100k tokens) au lieu de l'encoder en vision (≈1-13k). Cette
+    conversion rétablit l'encodage vision.
+
+    Renvoie la liste des conversions effectuées (pour le journal).
+    """
+    notes = []
+    for i, msg in enumerate(body.get("messages", []) or []):
+        if not isinstance(msg, dict) or "content" not in msg:
+            continue
+        new, n = _hoist_content(msg.get("content"))
+        if n:
+            msg["content"] = new
+            notes.append(
+                f"msg#{i} ({msg.get('role', '?')}) : "
+                f"{n} image(s) extraite(s) du texte"
+            )
+        else:
+            _dump_unparsed(i, msg.get("role", "?"), msg.get("content"))
+    return notes
+
+
+def _compress_images_in_body(body: dict) -> dict:
+    """Compresse les images d'un body Chat Completions (messages) in-place.
+
+    Parcours ``messages[*].content`` ; pour chaque part ``image_url``,
+    applique ``_compress_image_url``. Ne modifie que les data URI.
+    Renvoie ``True`` si au moins une image a été compressée.
+    """
+    if _image_max_side <= 0 or _image_quality >= 100:
+        return False
+    changed = False
+    for msg in body.get("messages", []) or []:
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        for part in content:
+            if not isinstance(part, dict) or part.get("type") != "image_url":
+                continue
+            iu = part.get("image_url")
+            if not isinstance(iu, dict):
+                continue
+            url = iu.get("url", "")
+            compressed = _compress_image_url(url)
+            if compressed:
+                iu["url"] = compressed
+                changed = True
+    return changed
 
 
 # ---------------------------------------------------------------------------
@@ -154,9 +463,19 @@ class RequestTranslator:
                     content = RequestTranslator._extract_content(item)
                     messages.append({"role": role, "content": content})
                 elif item_type == "function_call":
-                    # On ne peut pas représenter ça comme un message standard,
-                    # donc on l'ignore pour le moment
-                    pass
+                    # Convertir en message assistant avec tool_calls pour le template Jinja
+                    messages.append({
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [{
+                            "id": item.get("call_id", ""),
+                            "type": "function",
+                            "function": {
+                                "name": item.get("name", ""),
+                                "arguments": item.get("arguments", "{}"),
+                            }
+                        }]
+                    })
                 elif item_type == "function_call_output":
                     call_id = item.get("call_id", "")
                     output = item.get("output", "")
@@ -175,7 +494,10 @@ class RequestTranslator:
 
         # Cas: string simple
         if isinstance(content, str):
-            return content
+            text, rebuilt = _replace_stringified_images(content)
+            if "data:image/" in text:
+                return _split_text_on_data_uris(text)
+            return text if rebuilt else content
 
         # Cas: liste de content parts
         if isinstance(content, list):
@@ -183,11 +505,25 @@ class RequestTranslator:
             for part in content:
                 part_type = part.get("type", "")
                 if part_type == "input_text" or part_type == "output_text":
-                    parts.append({"type": "text", "text": part.get("text", "")})
+                    txt = part.get("text", "")
+                    # Images inlinées (base64 ou JSON d'octets) → parties image
+                    if isinstance(txt, str):
+                        txt, _ = _replace_stringified_images(txt)
+                    if isinstance(txt, str) and "data:image/" in txt:
+                        sub = _split_text_on_data_uris(txt)
+                        if any(s["type"] == "image_url" for s in sub):
+                            parts.extend(sub)
+                            continue
+                    parts.append({"type": "text", "text": txt})
                 elif part_type == "input_image":
+                    image_url = part.get("image_url", "")
+                    # Compression locale : réduit les tokens vision envoyés au modèle
+                    compressed = _compress_image_url(image_url)
+                    if compressed:
+                        image_url = compressed
                     parts.append({
                         "type": "image_url",
-                        "image_url": {"url": part.get("image_url", "")},
+                        "image_url": {"url": image_url},
                     })
             return parts if parts else ""
 
@@ -386,20 +722,34 @@ class StreamTranslator:
         delta = choice.get("delta", {})
         finish_reason = choice.get("finish_reason")
 
-        # Token de reasoning (DeepSeek, Laguna...)
+        # Token de reasoning (DeepSeek, Laguna...) → content_index 0
         reasoning = delta.get("reasoning_content", "")
+        
+        # Token de texte → content_index 1
+        content = delta.get("content", "")
+        
+        # Fallback: si le contenu a des balises <think> mais pas de reasoning_content,
+        # rediriger vers le flux reasoning
+        if not reasoning and content and "<think>" in content:
+            # Split at <think> boundaries for this chunk
+            if "</think>" in content:
+                parts = content.split("</think>", 1)
+                reasoning = parts[0].replace("<think>", "").replace("</think>", "")
+                content = parts[1] if len(parts) > 1 else ""
+            elif content.startswith("<think>"):
+                reasoning = content.replace("<think>", "")
+                content = ""
+        
         if reasoning:
             events.append(
                 f"event: response.reasoning_text.delta\n"
                 f"data: {json.dumps({'type': 'response.reasoning_text.delta', 'item_id': message_item_id, 'output_index': 0, 'content_index': 0, 'delta': reasoning}, ensure_ascii=False)}\n\n"
             )
 
-        # Token de texte
-        content = delta.get("content", "")
         if content:
             events.append(
                 f"event: response.output_text.delta\n"
-                f"data: {json.dumps({'type': 'response.output_text.delta', 'item_id': message_item_id, 'output_index': 0, 'content_index': 0, 'delta': content}, ensure_ascii=False)}\n\n"
+                f"data: {json.dumps({'type': 'response.output_text.delta', 'item_id': message_item_id, 'output_index': 0, 'content_index': 1, 'delta': content}, ensure_ascii=False)}\n\n"
             )
 
         # Fin du contenu + fin de l'output item
@@ -409,7 +759,7 @@ class StreamTranslator:
         if finish_reason:
             pass  # _handle_stream s'en charge
 
-        # Tool calls en streaming
+        # Tool calls en streaming (JSON natif via GBNF grammar)
         tool_calls = delta.get("tool_calls", [])
         for tc in tool_calls:
             func = tc.get("function", {})
@@ -417,14 +767,33 @@ class StreamTranslator:
             args = func.get("arguments", "")
             tc_id = tc.get("id", "")
             if name:
+                # Émettre output_item.added pour le function_call
+                fc_item_added = {
+                    "id": tc_id, "object": "realtime.item",
+                    "type": "function_call", "status": "in_progress",
+                    "call_id": tc_id, "name": name, "arguments": "",
+                }
+                fc_item_done = {
+                    "id": tc_id, "object": "realtime.item",
+                    "type": "function_call", "status": "completed",
+                    "call_id": tc_id, "name": name, "arguments": args,
+                }
+                events.append(
+                    f"event: response.output_item.added\n"
+                    f"data: {json.dumps({'type': 'response.output_item.added', 'output_index': 1, 'item': fc_item_added}, ensure_ascii=False)}\n\n"
+                )
                 events.append(
                     f"event: response.function_call_arguments.done\n"
-                    f"data: {json.dumps({'type': 'response.function_call_arguments.done', 'item_id': tc_id, 'output_index': 0, 'call_id': tc_id, 'name': name, 'arguments': args}, ensure_ascii=False)}\n\n"
+                    f"data: {json.dumps({'type': 'response.function_call_arguments.done', 'item_id': tc_id, 'output_index': 1, 'call_id': tc_id, 'name': name, 'arguments': args}, ensure_ascii=False)}\n\n"
+                )
+                events.append(
+                    f"event: response.output_item.done\n"
+                    f"data: {json.dumps({'type': 'response.output_item.done', 'output_index': 1, 'item': fc_item_done}, ensure_ascii=False)}\n\n"
                 )
             elif args:
                 events.append(
                     f"event: response.function_call_arguments.delta\n"
-                    f"data: {json.dumps({'type': 'response.function_call_arguments.delta', 'item_id': tc_id, 'output_index': 0, 'delta': args}, ensure_ascii=False)}\n\n"
+                    f"data: {json.dumps({'type': 'response.function_call_arguments.delta', 'item_id': tc_id, 'output_index': 1, 'delta': args}, ensure_ascii=False)}\n\n"
                 )
 
         return events
@@ -564,7 +933,19 @@ class ResponsesHandler(BaseHTTPRequestHandler):
         self.wfile.write(f"event: response.output_item.done\ndata: {event}\n\n".encode("utf-8"))
 
     def _format_bailing_tools(self, tools: list) -> str:
-        """Formate les définitions d'outils au format Bailing V3 (<tools> XML)."""
+        """Formate les définitions d'outils au format Bailing V3 (<tools> XML).
+        
+        Format exact du template Ling 3.0 / Step 3.7 :
+        <tools>
+        {tool_json}
+        </tools>
+        <tool_call>function_name
+        <arg_key>param</arg_key>
+        <arg_value>
+        value
+        </arg_value>
+        </tool_call>
+        """
         xml_parts = ["\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"]
         xml_parts.append("You are provided with function signatures within <tools></tools> XML tags:\n<tools>")
         for tool in tools:
@@ -579,9 +960,58 @@ class ResponsesHandler(BaseHTTPRequestHandler):
         xml_parts.append("the parameters required by the function, also point it out.\n")
         xml_parts.append("If you need to use a function, for each function call, output the function name ")
         xml_parts.append("and arguments within the following XML format:\n")
-        xml_parts.append("<tool_call>{function-name}\n<arg_key>{arg-key-1}</arg_key>\n<arg_value>{arg-value-1}</arg_value>\n")
-        xml_parts.append("<arg_key>{arg-key-2}</arg_key>\n<arg_value>{arg-value-2}</arg_value>\n...\n</tool_call>\n")
+        xml_parts.append("<tool_call>{function-name}\n<arg_key>{arg-key-1}</arg_key><arg_value>{arg-value-1}</arg_value>\n")
+        xml_parts.append("<arg_key>{arg-key-2}</arg_key><arg_value>{arg-value-2}</arg_value>\n...\n</tool_call>\n\n")
+        xml_parts.append("Chain MULTIPLE <tool_call> blocks back to back.\n")
+        xml_parts.append("Start directly with <tool_call> — no text before.\n")
         return "".join(xml_parts)
+
+    def _format_step_tools(self, tools: list) -> str:
+        """Formate les définitions d'outils au format Step 3.7 (<available_tools>)."""
+        parts = ["### Tools\n\n"]
+        parts.append("You may call functions to assist with the user query.\n")
+        parts.append("All available function signatures are listed below:\n")
+        parts.append("<available_tools>\n")
+        for tool in tools:
+            func = tool.get("function", tool)
+            parts.append(json.dumps({
+                "type": "function",
+                "function": {
+                    "name": func.get("name", ""),
+                    "description": func.get("description", ""),
+                    "parameters": func.get("parameters", {}),
+                },
+            }, ensure_ascii=False) + "\n")
+        parts.append("</available_tools>\n\n")
+        parts.append("If you need to call functions, output them in the following XML format.\n")
+        parts.append("You may call ONE or MULTIPLE functions in a single response — chain them\n")
+        parts.append("one after another without text in between, like this:\n\n")
+        parts.append("<tool_call>\n")
+        parts.append("<function=first_function>\n")
+        parts.append("<parameter=param1>\n")
+        parts.append("value1\n")
+        parts.append("</parameter>\n")
+        parts.append("</function>\n")
+        parts.append("</tool_call>\n")
+        parts.append("<tool_call>\n")
+        parts.append("<function=second_function>\n")
+        parts.append("<parameter=param2>\n")
+        parts.append("value2\n")
+        parts.append("</parameter>\n")
+        parts.append("</function>\n")
+        parts.append("</tool_call>\n\n")
+        parts.append("Output the tool call XML blocks FIRST, then you may optionally add\n")
+        parts.append("a brief text explanation AFTER the last </tool_call>. Never put text\n")
+        parts.append("before the first <tool_call> — always start directly with the XML.\n")
+        parts.append("The XML blocks must be consecutive — no text between them.\n\n")
+        parts.append("<IMPORTANT>\n")
+        parts.append("- Each function call must be wrapped in its own <tool_call>...</tool_call> block\n")
+        parts.append("- Inner <function=NAME>...</function> with <parameter=KEY>VALUE</parameter>\n")
+        parts.append("- Multiple tool calls = multiple <tool_call> blocks, back to back\n")
+        parts.append("- Required parameters MUST be specified\n")
+        parts.append("- START with <tool_call>. Optional text goes AFTER the last </tool_call>.\n")
+        parts.append("</IMPORTANT>\n")
+        return "".join(parts)
 
     @staticmethod
     def _parse_bailing_tool_calls(text: str) -> list[dict]:
@@ -594,8 +1024,8 @@ class ResponsesHandler(BaseHTTPRequestHandler):
         import re
         tool_calls = []
         
-        # Format 1: Bailing V3 (arg_key/arg_value)
-        pattern1 = r'<tool_call>([^\n<]+)\n(.*?)</tool_call>'
+        # Format 1: Bailing V3 (arg_key/arg_value) with newline after name
+        pattern1 = r'<tool_call>([^\n<]+)\n(.*?)\s*</tool_call>'
         for match in re.finditer(pattern1, text, re.DOTALL):
             name = match.group(1).strip()
             args_block = match.group(2)
@@ -611,6 +1041,61 @@ class ResponsesHandler(BaseHTTPRequestHandler):
                         pass
                     arguments[key] = value
                 if name:  # skip empty names
+                    tool_calls.append({
+                        "id": _gen_item_id("fc"),
+                        "type": "function",
+                        "function": {
+                            "name": name,
+                            "arguments": json.dumps(arguments, ensure_ascii=False),
+                        },
+                    })
+
+        # Format 1b: Bailing inline — name directly after <tool_call>, no newline
+        # <tool_call>name <arg_key>k</arg_key> <arg_value>v</arg_value></tool_call>
+        # Tolère les espaces entre name et <arg_key>
+        pattern1b = r'<tool_call>([^<\n]+)\s*((?:\s*<arg_key>[^<]*</arg_key>\s*<arg_value>.*?</arg_value>\s*)+)\s*</tool_call>'
+        for match in re.finditer(pattern1b, text, re.DOTALL):
+            name = match.group(1).strip().rstrip('>')  # nettoie le > parasite
+            args_block = match.group(2)
+            if '<arg_key>' in args_block:
+                arguments = {}
+                arg_pattern = r'<arg_key>\s*([^<]*?)\s*</arg_key>\s*<arg_value>\s*(.*?)\s*</arg_value>'
+                for am in re.finditer(arg_pattern, args_block, re.DOTALL):
+                    key = am.group(1).strip()
+                    value = am.group(2).strip()
+                    try:
+                        value = json.loads(value)
+                    except (json.JSONDecodeError, TypeError):
+                        pass
+                    arguments[key] = value
+                if name and arguments:
+                    tool_calls.append({
+                        "id": _gen_item_id("fc"),
+                        "type": "function",
+                        "function": {
+                            "name": name,
+                            "arguments": json.dumps(arguments, ensure_ascii=False),
+                        },
+                    })
+
+        # Format 1c: Hybrid — <function>NAME (as content, not attribute) + <arg_key>/<arg_value>
+        # <tool_call>\n<function>name<arg_key>k</arg_key><arg_value>v</arg_value></function>\n</tool_call>
+        pattern1c = r'<tool_call>\s*<function>([^<]+)((?:<arg_key>[^<]*</arg_key>\s*<arg_value>.*?</arg_value>\s*)+)</function>\s*</tool_call>'
+        for match in re.finditer(pattern1c, text, re.DOTALL):
+            name = match.group(1).strip()
+            args_block = match.group(2)
+            if '<arg_key>' in args_block:
+                arguments = {}
+                arg_pattern = r'<arg_key>([^<]*)</arg_key>\s*<arg_value>(.*?)</arg_value>'
+                for am in re.finditer(arg_pattern, args_block, re.DOTALL):
+                    key = am.group(1).strip()
+                    value = am.group(2).strip()
+                    try:
+                        value = json.loads(value)
+                    except (json.JSONDecodeError, TypeError):
+                        pass
+                    arguments[key] = value
+                if name and arguments:
                     tool_calls.append({
                         "id": _gen_item_id("fc"),
                         "type": "function",
@@ -695,14 +1180,74 @@ class ResponsesHandler(BaseHTTPRequestHandler):
                     },
                 })
 
+        # Format 5: Step 3.7 direct (<tool_name><param>v</param></tool_name>)
+        pattern5 = r'<(create_file|read_file|run_in_terminal|search|write_file|edit_file|delete_file|list_dir|manage_todo_list)([\s>])'
+        if re.search(pattern5, text):
+            # Chercher les blocs <tool_name>...</tool_name> pour les outils connus
+            known_tools = ['create_file', 'read_file', 'run_in_terminal', 'write_file',
+                          'edit_file', 'delete_file', 'list_dir', 'search',
+                          'manage_todo_list', 'create_files', 'execute_command',
+                          'run_command', 'web_search', 'web_fetch']
+            for tool_name in known_tools:
+                pattern = rf'<{tool_name}[\s>](.*?)</{tool_name}>'
+                for m in re.finditer(pattern, text, re.DOTALL):
+                    params_block = m.group(1).strip()
+                    arguments = {}
+                    # Extraire les paramètres: <param>value</param>
+                    param_pat = r'<(\w+)>(.*?)</\1>'
+                    for pm in re.finditer(param_pat, params_block, re.DOTALL):
+                        key = pm.group(1).strip()
+                        value = pm.group(2).strip()
+                        try:
+                            value = json.loads(value)
+                        except (json.JSONDecodeError, TypeError):
+                            pass
+                        arguments[key] = value
+                    if tool_name:
+                        tool_calls.append({
+                            "id": _gen_item_id("fc"),
+                            "type": "function",
+                            "function": {
+                                "name": tool_name,
+                                "arguments": json.dumps(arguments, ensure_ascii=False),
+                            },
+                        })
+
         return tool_calls
+
+    def _multi_key_enforcing(self) -> bool:
+        store = getattr(self.adapter, "api_keys", None)
+        return bool(store is not None and store.enforcing)
+
+    def _require_named_key(self) -> bool:
+        """Valide le jeton quand la gestion multi-clés est active.
+
+        Retourne True si la requête peut continuer ; sinon une réponse 401 a
+        déjà été envoyée.
+        """
+        if not self._multi_key_enforcing():
+            return True
+        store = self.adapter.api_keys
+        auth = self.headers.get("Authorization", "")
+        token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+        if not token:
+            token = (self.headers.get("x-api-key", "") or "").strip()
+        entry = store.authenticate(token) if token else None
+        if entry is not None:
+            store.touch(entry.get("id", ""))
+            return True
+        self.adapter._log("[auth] requête refusée : clé absente ou inconnue")
+        self._send_error_json(401, "invalid_api_key",
+                              "Missing or invalid API key. Use 'Authorization: Bearer <key>' "
+                              "or 'x-api-key: <key>'. /health stays open.")
+        return False
 
     def _proxy_get(self, path: str):
         """Proxy une requête GET vers le serveur llama-server principal."""
         try:
             headers = {}
             auth = self.headers.get("Authorization", "")
-            if auth:
+            if auth and not self._multi_key_enforcing():
                 headers["Authorization"] = auth
             elif self.adapter.api_key:
                 headers["Authorization"] = f"Bearer {self.adapter.api_key}"
@@ -754,9 +1299,36 @@ class ResponsesHandler(BaseHTTPRequestHandler):
             content_length = int(self.headers.get("Content-Length", 0))
             body = self.rfile.read(content_length) if content_length > 0 else b"{}"
 
+            # Validation du modèle (Chat Completions passthrough)
+            if self.adapter.loaded_model:
+                try:
+                    body_json = json.loads(body)
+                    requested_model = body_json.get("model", "")
+                    if requested_model and requested_model not in self.adapter._accepted_models():
+                        self._send_error_json(400, "model_not_loaded",
+                            f"Model '{requested_model}' is not loaded. Currently loaded: '{self.adapter.loaded_model}'")
+                        return
+                except json.JSONDecodeError:
+                    pass  # Corps non-JSON, on laisse passer
+
+            # Vision : (1) ré-extraire les images inlinées en base64 dans du
+            # texte (agents VS Code / captures d'outil) vers de vraies parties
+            # image_url — sinon le modèle les tokenise comme du texte (~100k
+            # tokens au lieu de ~1k) ; (2) redimensionner/compresser les images.
+            try:
+                body_dict = json.loads(body)
+                hoist_notes = hoist_inline_images(body_dict)
+                compressed = _compress_images_in_body(body_dict)
+                if hoist_notes or compressed:
+                    body = json.dumps(body_dict).encode("utf-8")
+                for note in hoist_notes:
+                    self.adapter._log(f"[vision] {note}")
+            except Exception:
+                pass  # corps non-JSON : rien à transformer
+
             headers = {"Content-Type": "application/json"}
             auth = self.headers.get("Authorization", "")
-            if auth:
+            if auth and not self._multi_key_enforcing():
                 headers["Authorization"] = auth
             elif self.adapter.api_key:
                 headers["Authorization"] = f"Bearer {self.adapter.api_key}"
@@ -774,25 +1346,41 @@ class ResponsesHandler(BaseHTTPRequestHandler):
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(resp.content)))
                 self.send_header("Access-Control-Allow-Origin", "*")
-                self.send_header("Connection", "close")
                 self.end_headers()
                 self.wfile.write(resp.content)
                 return
 
-            # Streaming passthrough (SSE)
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Cache-Control", "no-cache")
-            self.send_header("Connection", "close")
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.end_headers()
+            # Vérifier si le client veut du streaming
+            try:
+                body_json = json.loads(body)
+                is_stream = body_json.get("stream", False)
+            except Exception:
+                is_stream = False
 
-            for line in resp.iter_lines(decode_unicode=False):
-                if line:
-                    self.wfile.write(line + b"\n")
-                    self.wfile.flush()
+            if is_stream:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.end_headers()
+                for line in resp.iter_lines(decode_unicode=False):
+                    if line:
+                        try:
+                            self.wfile.write(line + b"\n")
+                            self.wfile.flush()
+                        except (BrokenPipeError, ConnectionResetError):
+                            break
+            else:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp.content)))
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.end_headers()
+                self.wfile.write(resp.content)
         except requests.RequestException as e:
             self._send_error_json(502, "proxy_error", f"Failed: {e}")
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # client disconnected during streaming
 
     def do_OPTIONS(self):
         """CORS preflight."""
@@ -853,6 +1441,8 @@ class ResponsesHandler(BaseHTTPRequestHandler):
             return
 
         # GET /v1/models → proxy vers le serveur principal
+        if parsed.path in ("/v1/models", "/models") and not self._require_named_key():
+            return
         if parsed.path == "/v1/models":
             self._proxy_get("/v1/models")
             return
@@ -863,6 +1453,8 @@ class ResponsesHandler(BaseHTTPRequestHandler):
             return
 
         # GET /v1/responses/{id}
+        if parsed.path.startswith("/v1/responses/") and not self._require_named_key():
+            return
         match = re.match(r"^/v1/responses/(resp_[a-f0-9]+)$", parsed.path)
         if match:
             response_id = match.group(1)
@@ -908,20 +1500,32 @@ class ResponsesHandler(BaseHTTPRequestHandler):
 
     def _do_post_inner(self, parsed):
         # Passthrough Chat Completions → proxy direct vers llama-server
-        if parsed.path == "/v1/chat/completions" or parsed.path == "/chat/completions":
-            self._proxy_post("/v1/chat/completions")
+        if parsed.path in ("/v1/chat/completions", "/chat/completions"):
+            if not self._require_named_key():
+                return
+            self._proxy_post(parsed.path)
             return
 
         # Accepter /v1/responses et /responses (alias)
-        if parsed.path != "/v1/responses" and parsed.path != "/responses":
+        if parsed.path not in ("/v1/responses", "/responses"):
             self._send_error_json(404, "not_found", f"Unknown endpoint: {parsed.path}")
+            return
+
+        if not self._require_named_key():
             return
 
         # Lire le body
         content_length = int(self.headers.get("Content-Length", 0))
         body = json.loads(self.rfile.read(content_length)) if content_length > 0 else {}
+        
+        # Validation du modèle
+        requested_model = body.get("model", "")
+        if requested_model and self.adapter.loaded_model and requested_model not in self.adapter._accepted_models():
+            self._send_error_json(400, "model_not_loaded",
+                f"Model '{requested_model}' is not loaded. Currently loaded: '{self.adapter.loaded_model}'")
+            return
 
-        # Injecter le previous_response_id dans l'input si présent
+        # Injecter le previous_response_id
         previous_id = body.get("previous_response_id")
         if previous_id:
             prev_items = self.adapter.store.get_input_items(previous_id)
@@ -933,32 +1537,29 @@ class ResponsesHandler(BaseHTTPRequestHandler):
                     current_input = []
                 body["input"] = prev_items + current_input
 
-        # Traduire la requête
+        # Traduire Responses → Chat Completions
         try:
             chat_body = RequestTranslator.translate(body)
         except Exception as e:
             self._send_error_json(400, "invalid_request", f"Failed to translate request: {e}")
             return
 
-        # Bailing V3 workaround : le template formate les outils en XML,
-        # mais llama.cpp impose une grammaire JSON native → conflit.
-        # On retire "tools" du body Chat Completions (le template s'en charge)
-        # et on les injecte dans le message système pour le modèle.
-        # Peut être activé globalement (config) ou par requête (body.bailing_format).
-        use_bailing = self.adapter.bailing_format or body.get("bailing_format", False)
-        if use_bailing and "tools" in chat_body:
-            bailing_tools = chat_body.pop("tools", [])
+        # Stripper les outils et les injecter en Bailing XML dans le system prompt
+        if "tools" in chat_body:
+            xml_tools = chat_body.pop("tools", [])
             chat_body.pop("tool_choice", None)
-            # Injecter les définitions d'outils dans le message système
-            if bailing_tools:
-                tools_xml = self._format_bailing_tools(bailing_tools)
+            if xml_tools:
+                tools_xml = self._format_bailing_tools(xml_tools)
                 sys_msg = chat_body.get("messages", [{}])[0]
                 if sys_msg.get("role") == "system":
-                    sys_msg["content"] = sys_msg.get("content", "") + tools_xml
+                    existing = sys_msg.get("content", "")
+                    if isinstance(existing, list):
+                        existing = " ".join(p.get("text", p.get("value", "")) for p in existing if isinstance(p, dict))
+                    sys_msg["content"] = tools_xml + "\n\n" + (existing or "")
                 else:
                     chat_body["messages"].insert(0, {"role": "system", "content": tools_xml})
 
-        # Auth header à propager
+        # Auth header
         auth_header = self.headers.get("Authorization", "")
         headers = {"Content-Type": "application/json"}
         if auth_header:
@@ -969,11 +1570,11 @@ class ResponsesHandler(BaseHTTPRequestHandler):
         stream = body.get("stream", False)
 
         if stream:
-            self._handle_stream(chat_body, headers, body)
+            self._handle_stream(chat_body, headers, body, use_xml=True)
         else:
-            self._handle_sync(chat_body, headers, body)
+            self._handle_sync(chat_body, headers, body, use_xml=True)
 
-    def _handle_sync(self, chat_body: dict, headers: dict, original_body: dict):
+    def _handle_sync(self, chat_body: dict, headers: dict, original_body: dict, use_xml: bool = False):
         """Gère une requête non-streaming."""
         try:
             resp = requests.post(
@@ -1006,22 +1607,52 @@ class ResponsesHandler(BaseHTTPRequestHandler):
             self._send_error_json(500, "translation_error", f"Failed to translate response: {e}")
             return
 
-        # Bailing V3: parser les <tool_call> XML dans la réponse
-        use_bailing = self.adapter.bailing_format or original_body.get("bailing_format", False)
-        if use_bailing:
-            raw_text = ResponseTranslator._extract_text(responses_resp.get("output", []))
-            bailing_calls = self._parse_bailing_tool_calls(raw_text)
-            if bailing_calls:
-                # Ajouter les function_call au tableau output
-                for fc in bailing_calls:
-                    responses_resp["output"].append({
-                        "id": fc["id"],
-                        "type": "function_call",
-                        "call_id": fc.get("call_id", fc["id"]),
-                        "name": fc["function"]["name"],
-                        "arguments": fc["function"]["arguments"],
-                        "status": "completed",
-                    })
+        # Parser les <tool_call> XML dans la réponse (tous modes — le template
+        # Step 3.7 demande au modèle de répondre en XML même en mode natif,
+        # donc on parse TOUJOURS, pas seulement en mode Bailing/Step)
+        import re
+        raw_text = ResponseTranslator._extract_text(responses_resp.get("output", []))
+        bailing_calls = self._parse_bailing_tool_calls(raw_text)
+        if bailing_calls:
+            # Ajouter les function_call au tableau output
+            for fc in bailing_calls:
+                responses_resp["output"].append({
+                    "id": fc["id"],
+                    "type": "function_call",
+                    "call_id": fc.get("call_id", fc["id"]),
+                    "name": fc["function"]["name"],
+                    "arguments": fc["function"]["arguments"],
+                    "status": "completed",
+                })
+            # Nettoyer le XML du texte affiché
+            clean = re.sub(r'<tool_call>.*?</tool_call>', '', raw_text, flags=re.DOTALL)
+            clean = re.sub(r'<think[\s>].*?</think>', '', clean, flags=re.DOTALL)
+            clean = re.sub(r'<thinking[\s>].*?</thinking>', '', clean, flags=re.DOTALL)
+            clean = re.sub(r'\n{3,}', '\n\n', clean).strip()
+            responses_resp["output_text"] = clean
+            for item in responses_resp.get("output", []):
+                if item.get("type") == "message":
+                    for c in item.get("content", []):
+                        if c.get("type") == "output_text":
+                            c["text"] = re.sub(r'<tool_call>.*?</tool_call>', '', c.get("text", ""), flags=re.DOTALL).strip()
+                            c["text"] = re.sub(r'<think[\s>].*?</think>', '', c.get("text", ""), flags=re.DOTALL).strip()
+                            c["text"] = re.sub(r'<thinking[\s>].*?</thinking>', '', c.get("text", ""), flags=re.DOTALL).strip()
+
+        # Toujours nettoyer les <think>/<thinking> (Laguna, DeepSeek, etc.)
+        for item in responses_resp.get("output", []):
+            if item.get("type") == "message":
+                for c in item.get("content", []):
+                    if c.get("type") == "output_text":
+                        txt = c.get("text", "")
+                        txt = re.sub(r'<think[\s>].*?</think>', '', txt, flags=re.DOTALL)
+                        txt = re.sub(r'<thinking[\s>].*?</thinking>', '', txt, flags=re.DOTALL)
+                        c["text"] = txt.strip()
+        # Nettoyer aussi output_text au top level
+        ot = responses_resp.get("output_text", "")
+        if ot:
+            ot = re.sub(r'<think[\s>].*?</think>', '', ot, flags=re.DOTALL)
+            ot = re.sub(r'<thinking[\s>].*?</thinking>', '', ot, flags=re.DOTALL)
+            responses_resp["output_text"] = ot.strip()
 
         # Stocker pour previous_response_id
         store = original_body.get("store", True)
@@ -1031,7 +1662,7 @@ class ResponsesHandler(BaseHTTPRequestHandler):
 
         self._send_json(200, responses_resp)
 
-    def _handle_stream(self, chat_body: dict, headers: dict, original_body: dict):
+    def _handle_stream(self, chat_body: dict, headers: dict, original_body: dict, use_xml: bool = False):
         """Gère une requête streaming avec traduction SSE."""
         response_id = _gen_response_id()
 
@@ -1061,7 +1692,7 @@ class ResponsesHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
-        self.send_header("Connection", "close")
+        self.send_header("X-Accel-Buffering", "no")
         self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
 
@@ -1089,12 +1720,15 @@ class ResponsesHandler(BaseHTTPRequestHandler):
         self.wfile.write(f"event: response.in_progress\ndata: {in_progress_event}\n\n".encode("utf-8"))
         self.wfile.flush()
 
-        # Un seul output_item (message) — reasoning sera inline dans le texte
+        # Output items: reasoning (content_index=0) + texte (content_index=1)
         self._emit_output_item_added(item_id, "message", 0, role="assistant")
-        self._emit_content_part_added(item_id, 0, 0, "output_text")
+        self._emit_content_part_added(item_id, 0, 0, "reasoning_text")
+        self._emit_content_part_added(item_id, 0, 1, "output_text")
         self.wfile.flush()
 
         accumulated_text = ""
+        json_tool_calls = []  # tool calls JSON émis pendant le stream (Ling natif)
+        # use_xml est passé par _do_post_inner (inclut l'auto-détection Ling/Step)
 
         try:
             for line in resp.iter_lines(decode_unicode=True):
@@ -1103,23 +1737,165 @@ class ResponsesHandler(BaseHTTPRequestHandler):
                         line, item_id, item_id
                     )
                     for event_str in sse_events:
-                        self.wfile.write(event_str.encode("utf-8"))
-                        self.wfile.flush()
+                        # Accumuler TOUS les deltas texte/reasoning pour le parsing final
+                        is_text_delta = "response.output_text.delta" in event_str
+                        is_reasoning_delta = "response.reasoning_text.delta" in event_str
+                        if use_xml and (is_text_delta or is_reasoning_delta):
+                            try:
+                                delta_data = json.loads(event_str.split("\n")[1].replace("data: ", ""))
+                                chunk = delta_data.get("delta", "")
+                                new_acc = accumulated_text + chunk
+                                # Détecter si on est dans un bloc outil non fermé
+                                # Formats: <tool_call>, <create_file>, <manage_todo_list>, etc.
+                                in_tool = False
+                                for tag in ("tool_call", "create_file", "read_file",
+                                             "run_in_terminal", "write_file", "edit_file",
+                                             "delete_file", "list_dir", "manage_todo_list",
+                                             "execute_command", "web_search", "web_fetch",
+                                             "think", "thinking"):
+                                    tag_open = new_acc.rfind(f"<{tag}>") if f"<{tag}>" in new_acc else new_acc.rfind(f"<{tag} ")
+                                    tag_close = new_acc.rfind(f"</{tag}>")
+                                    if tag_open > tag_close:
+                                        in_tool = True
+                                        break
+                                if not in_tool:
+                                    # Nettoyer les fermetures résiduelles
+                                    for tag in ("tool_call", "create_file", "read_file",
+                                                 "run_in_terminal", "write_file", "edit_file",
+                                                 "delete_file", "list_dir", "manage_todo_list",
+                                                 "think", "thinking"):
+                                        chunk = chunk.replace(f"</{tag}>", "")
+                                    if chunk:
+                                        clean_event = f"event: response.output_text.delta\ndata: {json.dumps({'type': 'response.output_text.delta', 'item_id': item_id, 'output_index': 0, 'content_index': 0, 'delta': chunk}, ensure_ascii=False)}\n\n"
+                                        self.wfile.write(clean_event.encode("utf-8"))
+                                        self.wfile.flush()
+                                accumulated_text = new_acc
+                            except Exception:
+                                self.wfile.write(event_str.encode("utf-8"))
+                                self.wfile.flush()
+                                # Fallback: accumuler même en cas d'erreur de parsing
+                                try:
+                                    chunk = event_str.split('"delta":"', 1)[-1].split('"', 1)[0] if '"delta":"' in event_str else ""
+                                    accumulated_text += chunk
+                                except Exception:
+                                    pass
+                        else:
+                            self.wfile.write(event_str.encode("utf-8"))
+                            self.wfile.flush()
+                            # Tracker les tool calls JSON (Ling natif) pour response.completed
+                            if not use_xml and "response.function_call_arguments.done" in event_str:
+                                try:
+                                    data_part = event_str.split("data: ", 1)[1]
+                                    fc_data = json.loads(data_part)
+                                    json_tool_calls.append({
+                                        "id": fc_data.get("item_id", _gen_item_id("fc")),
+                                        "object": "realtime.item",
+                                        "type": "function_call",
+                                        "call_id": fc_data.get("call_id", ""),
+                                        "name": fc_data.get("name", ""),
+                                        "arguments": fc_data.get("arguments", "{}"),
+                                        "status": "completed",
+                                    })
+                                except Exception:
+                                    pass
 
-                        if "response.output_text.delta" in event_str:
+                        if "response.output_text.delta" in event_str and not use_xml:
                             try:
                                 delta_data = json.loads(event_str.split("\n")[1].replace("data: ", ""))
                                 accumulated_text += delta_data.get("delta", "")
                             except Exception:
                                 pass
-        except Exception:
-            pass
+                        elif "response.reasoning_text.delta" in event_str and not use_xml:
+                            try:
+                                delta_data = json.loads(event_str.split("\n")[1].replace("data: ", ""))
+                                accumulated_text += delta_data.get("delta", "")
+                            except Exception:
+                                pass
+        except Exception as e:
+            self.adapter._log(f"[WARN] stream interrupted: {e} (accumulated={len(accumulated_text)} chars, last_100={accumulated_text[-100:] if accumulated_text else 'EMPTY'})")
 
         # --- Événements de fin de stream ---
         try:
-            # Finaliser le message (plus d'item reasoning séparé)
-            self._emit_content_part_done(item_id, 0, 0, "output_text", accumulated_text)
-            self._emit_output_item_done(item_id, 0, "message", accumulated_text, role="assistant")
+            # Parser les <tool_call> XML avant de finaliser (tous modes)
+            bailing_calls = []
+            if accumulated_text:
+                self.adapter._log(f"[DEBUG] stream_end: accumulated_text first 200 chars: {accumulated_text[:200]}")
+                bailing_calls = self._parse_bailing_tool_calls(accumulated_text)
+                if bailing_calls:
+                    self.adapter._log(f"[DEBUG] stream_end: parsed {len(bailing_calls)} tool call(s): {[(fc['function']['name'], fc['function']['arguments'][:80]) for fc in bailing_calls]}")
+                else:
+                    self.adapter._log(f"[DEBUG] stream_end: NO tool calls parsed. accumulated_text last 300 chars: ...{accumulated_text[-300:]}")
+            else:
+                self.adapter._log("[DEBUG] stream_end: accumulated_text EMPTY (model output no text)")
+
+            # Émettre les function_call en SSE (nécessaire pour VS Code)
+            fc_items = []
+            for fc in bailing_calls:
+                fc_id = fc["id"]
+                # output_item.added pour le function_call
+                fc_added = json.dumps({
+                    "type": "response.output_item.added",
+                    "output_index": 1 + len(fc_items),
+                    "item": {
+                        "id": fc_id, "object": "realtime.item",
+                        "type": "function_call", "status": "completed",
+                        "call_id": fc.get("call_id", fc_id),
+                        "name": fc["function"]["name"],
+                        "arguments": fc["function"]["arguments"],
+                    },
+                }, ensure_ascii=False)
+                self.wfile.write(f"event: response.output_item.added\ndata: {fc_added}\n\n".encode("utf-8"))
+                # function_call_arguments.done
+                fc_done = json.dumps({
+                    "type": "response.function_call_arguments.done",
+                    "item_id": fc_id, "output_index": 1 + len(fc_items),
+                    "name": fc["function"]["name"],
+                    "arguments": fc["function"]["arguments"],
+                }, ensure_ascii=False)
+                self.wfile.write(f"event: response.function_call_arguments.done\ndata: {fc_done}\n\n".encode("utf-8"))
+                # output_item.done pour le function_call (VS Code Copilot l'attend)
+                fc_item_done = json.dumps({
+                    "type": "response.output_item.done",
+                    "output_index": 1 + len(fc_items),
+                    "item": {
+                        "id": fc_id, "object": "realtime.item",
+                        "type": "function_call", "status": "completed",
+                        "call_id": fc.get("call_id", fc_id),
+                        "name": fc["function"]["name"],
+                        "arguments": fc["function"]["arguments"],
+                    },
+                }, ensure_ascii=False)
+                self.wfile.write(f"event: response.output_item.done\ndata: {fc_item_done}\n\n".encode("utf-8"))
+                fc_items.append({
+                    "id": fc_id, "type": "function_call",
+                    "call_id": fc.get("call_id", fc_id),
+                    "name": fc["function"]["name"],
+                    "arguments": fc["function"]["arguments"],
+                    "status": "completed",
+                })
+                self.wfile.flush()
+
+            # Nettoyer le texte des blocs <tool_call> XML et <think> (affichage propre)
+            display_text = accumulated_text
+            if bailing_calls:
+                import re
+                # Nettoyer tous les formats XML d'outils
+                display_text = accumulated_text
+                for tag in ("tool_call", "create_file", "read_file", "run_in_terminal",
+                             "write_file", "edit_file", "delete_file", "list_dir",
+                             "manage_todo_list", "execute_command", "web_search", "web_fetch"):
+                    display_text = re.sub(rf'<{tag}[\s>].*?</{tag}>', '', display_text, flags=re.DOTALL)
+                display_text = re.sub(r'\n{3,}', '\n\n', display_text).strip()
+            # Toujours nettoyer les <think> / <thinking> (Laguna, DeepSeek, etc.)
+            import re
+            display_text = re.sub(r'<think[\s>].*?</think>', '', display_text, flags=re.DOTALL)
+            display_text = re.sub(r'<thinking[\s>].*?</thinking>', '', display_text, flags=re.DOTALL)
+            display_text = re.sub(r'\n{3,}', '\n\n', display_text).strip()
+
+            # Finaliser les content parts: reasoning (0) + texte (1)
+            self._emit_content_part_done(item_id, 0, 0, "reasoning_text", "")
+            self._emit_content_part_done(item_id, 0, 1, "output_text", display_text)
+            self._emit_output_item_done(item_id, 0, "message", display_text, role="assistant")
             self.wfile.flush()
 
             # Construire l'output pour response.completed
@@ -1129,22 +1905,18 @@ class ResponsesHandler(BaseHTTPRequestHandler):
                 "type": "message",
                 "status": "completed",
                 "role": "assistant",
-                "content": [{"type": "output_text", "text": accumulated_text, "annotations": []}],
+                "content": [
+                    {"type": "reasoning_text", "text": "", "annotations": []},
+                    {"type": "output_text", "text": display_text, "annotations": []},
+                ],
             }
+            output_items = [msg_item] + fc_items + json_tool_calls
 
-            # Bailing V3: parser les <tool_call> dans le texte accumulé
-            use_bailing = self.adapter.bailing_format or original_body.get("bailing_format", False)
-            if use_bailing and accumulated_text:
-                bailing_calls = self._parse_bailing_tool_calls(accumulated_text)
-                for fc in bailing_calls:
-                    output_items.append({
-                        "id": fc["id"],
-                        "type": "function_call",
-                        "call_id": fc.get("call_id", fc["id"]),
-                        "name": fc["function"]["name"],
-                        "arguments": fc["function"]["arguments"],
-                        "status": "completed",
-                    })
+            # Fallback: si pas de texte mais des tool calls JSON (Ling natif)
+            if not display_text and json_tool_calls:
+                names = [tc["name"] for tc in json_tool_calls]
+                display_text = f"[Tool calls: {', '.join(names)}]"
+                self.adapter._log(f"[DEBUG] stream_end: {len(json_tool_calls)} JSON tool call(s): {names}")
 
             # 3. response.completed
             response_completed = json.dumps({
@@ -1153,9 +1925,9 @@ class ResponsesHandler(BaseHTTPRequestHandler):
                     "id": response_id,
                     "object": "response",
                     "status": "completed",
-                    "output": [msg_item],
-                    "output_text": accumulated_text,
-                    "usage": {"input_tokens": 0, "output_tokens": len(accumulated_text.split()), "total_tokens": 0},
+                    "output": output_items,
+                    "output_text": display_text,
+                    "usage": {"input_tokens": 0, "output_tokens": len(display_text.split()), "total_tokens": 0},
                 },
             }, ensure_ascii=False)
             self.wfile.write(f"event: response.completed\ndata: {response_completed}\n\n".encode("utf-8"))
@@ -1164,8 +1936,34 @@ class ResponsesHandler(BaseHTTPRequestHandler):
             # 4. [DONE]
             self.wfile.write(b"data: [DONE]\n\n")
             self.wfile.flush()
-        except Exception:
-            pass
+            self.close_connection = True
+        except Exception as e:
+            import traceback
+            self.adapter._log(f"[ERROR] stream_end crashed: {e}\n{traceback.format_exc()}")
+            # Fallback : envoyer un response.completed minimal pour ne pas laisser
+            # le client en attente infinie
+            try:
+                display_text = accumulated_text if 'accumulated_text' in dir() else ""
+                response_completed = json.dumps({
+                    "type": "response.completed",
+                    "response": {
+                        "id": response_id,
+                        "object": "response",
+                        "status": "completed",
+                        "output": [{
+                            "id": item_id, "type": "message", "role": "assistant",
+                            "status": "completed",
+                            "content": [{"type": "output_text", "text": display_text, "annotations": []}],
+                        }],
+                        "output_text": display_text,
+                        "usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+                    },
+                }, ensure_ascii=False)
+                self.wfile.write(f"event: response.completed\ndata: {response_completed}\n\n".encode("utf-8"))
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+            except Exception:
+                pass
 
         # Stocker la réponse complète si demandé
         store = original_body.get("store", True)
@@ -1175,14 +1973,14 @@ class ResponsesHandler(BaseHTTPRequestHandler):
                 "type": "message",
                 "role": "assistant",
                 "status": "completed",
-                "content": [{"type": "output_text", "text": accumulated_text, "annotations": [], "logprobs": []}],
+                "content": [{"type": "output_text", "text": display_text, "annotations": [], "logprobs": []}],
             }]
             stored_response = {
                 "id": response_id,
                 "object": "response",
                 "status": "completed",
                 "output": stored_output,
-                "output_text": accumulated_text,
+                "output_text": display_text,
                 "usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
             }
             input_items = self._extract_input_items(original_body)
@@ -1214,21 +2012,43 @@ class ResponsesAdapter:
 
     def __init__(self, chat_url: str = "http://127.0.0.1:1412/v1/chat/completions",
                   api_key: str = "", port: int = 1413, host: str = "127.0.0.1",
-                  template_path: str = "", bailing_format: bool = False):
+                  template_path: str = "", bailing_format: bool = False,
+                  loaded_model: str = "", model_alias: str = "",
+                  vision_image_max_side: int = 1024,
+                  vision_image_quality: int = 85,
+                  api_keys=None):
         self.chat_url = chat_url
         self.api_key = api_key
+        # ApiKeyStore global : si la gestion multi-clés est active, le jeton
+        # reçu doit correspondre à une clé nommée et la requête repart vers le
+        # moteur avec sa clé interne (self.api_key).
+        self.api_keys = api_keys
         self.port = port
         self.host = host
         self.template_path = template_path
         self.bailing_format = bailing_format
+        self.loaded_model = loaded_model
+        self.model_alias = model_alias
         self.store = ResponseStore()
         self._server: Optional[HTTPServer] = None
         self._thread: Optional[threading.Thread] = None
         self._running = False
         self._logs: list[str] = []
 
+        # Compression des images vision (réduit la saturation du contexte)
+        _set_image_compression(vision_image_max_side, vision_image_quality)
+
         if self.bailing_format:
             self._log("Bailing/XML tool format ENABLED (config)")
+
+    def _accepted_models(self) -> set:
+        """Modèles acceptés : le nom interne + l'ID public (alias)."""
+        acc = set()
+        if self.loaded_model:
+            acc.add(self.loaded_model)
+        if self.model_alias:
+            acc.add(self.model_alias)
+        return acc
 
     def _log(self, msg: str, *args):
         try:

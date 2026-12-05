@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}Connexion — ROCmFP4 Manager{% endblock %}
+{% block content %}
+<section class="card card-narrow">
+  <header class="card-head"><span class="tile">🔒</span><h2>Connexion</h2></header>
+  {% if error %}<p class="error">Mot de passe incorrect.</p>{% endif %}
+  <form method="post" action="/login" class="row">
+    <input class="input" type="password" name="password" placeholder="Mot de passe"
+           autofocus required>
+    <button class="btn btn-primary" type="submit">Entrer</button>
+  </form>
+  <p class="muted">Le mot de passe se règle dans l'onglet Settings de l'application
+     (clé <code>web_password</code>).</p>
+</section>
+{% endblock %}

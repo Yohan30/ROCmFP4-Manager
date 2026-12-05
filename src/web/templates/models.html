@@ -1,0 +1,122 @@
+{% extends "base.html" %}
+{% set active = 'models' %}
+{% block title %}Models — ROCmFP4 Manager{% endblock %}
+
+{% block content %}
+<div class="instance-bar">
+  <span class="muted">Instance :</span>
+  {% for inst in instances %}
+    <a class="chip {% if current and inst.id == current.id %}chip-active{% endif %}"
+       href="/models?instance={{ inst.id }}"
+       title="{{ inst.name }} — port {{ inst.port }} — {{ inst.model or 'aucun modèle' }}">
+      {{ inst.label }}</a>
+  {% endfor %}
+  <button class="btn btn-small" id="add-instance" title="Créer une nouvelle instance">+ Instance</button>
+</div>
+
+<section class="card">
+  <header class="card-head">
+    <span class="tile">📦</span><h2>Modèles disponibles sur le serveur</h2>
+    <span class="spacer"></span>
+    <button class="btn btn-small" id="models-refresh">Rescanner</button>
+  </header>
+  <p class="muted" id="models-root">…</p>
+  <input class="input" id="models-filter" placeholder="Filtrer par nom…" style="margin-bottom:12px">
+  <table class="table" id="models-table">
+    <thead>
+      <tr><th>Nom</th><th>Type</th><th class="right">Taille</th><th></th></tr>
+    </thead>
+    <tbody><tr><td colspan="4" class="muted">Chargement…</td></tr></tbody>
+  </table>
+</section>
+
+<section class="card" id="hf-card">
+  <header class="card-head">
+    <span class="tile">🤗</span><h2>Rechercher sur HuggingFace</h2>
+    <span class="spacer"></span>
+    <span class="muted" id="hf-count"></span>
+  </header>
+  <div class="row">
+    <input class="input" id="hf-query" list="hf-history"
+           placeholder="Qwen3.5, ROCmFP4, NVFP4, DeepSeek… (Entrée pour chercher)">
+    <datalist id="hf-history"></datalist>
+    <button class="btn btn-primary" id="hf-search">Rechercher</button>
+    <label class="row toggle"><input type="checkbox" id="hf-rocmfp4"> ROCmFP4 seulement</label>
+    <label class="row toggle"><input type="checkbox" id="hf-gated"> Masquer les dépôts protégés</label>
+  </div>
+  <div class="chip-row" id="hf-presets">
+    <button class="chip" data-q="ROCmFP4">🔴 ROCmFP4</button>
+    <button class="chip" data-q="NVFP4">🔶 NVFP4</button>
+    <button class="chip" data-q="Qwen">🤖 Qwen</button>
+    <button class="chip" data-q="DeepSeek">🧠 DeepSeek</button>
+    <button class="chip" data-q="Llama">📚 Llama</button>
+    <button class="chip" data-q="GGUF iMatrix">⭐ iMatrix</button>
+  </div>
+  <p class="muted" id="hf-help">
+    La recherche et le téléchargement se font <b>sur le serveur</b> : les fichiers
+    arrivent directement dans <span class="mono" id="hf-root">…</span>, jamais depuis
+    le poste client. Un double-clic sur un résultat affiche ses fichiers.
+  </p>
+  <div class="scroll-area">
+    <table class="table" id="hf-table">
+      <thead>
+        <tr><th>Modèle</th><th>Auteur</th><th class="right">Téléch.</th>
+            <th class="right">Taille</th><th>Type</th><th></th></tr>
+      </thead>
+      <tbody><tr><td colspan="6" class="muted">Saisis une recherche pour commencer.</td></tr></tbody>
+    </table>
+  </div>
+</section>
+
+<section class="card" id="downloads-card" hidden>
+  <header class="card-head">
+    <span class="tile">⬇️</span><h2>Téléchargements</h2>
+    <span class="spacer"></span>
+    <span class="muted" id="dl-summary"></span>
+    <button class="btn btn-small" id="dl-clear">Masquer les terminés</button>
+  </header>
+  <div class="dl-list" id="dl-list"></div>
+</section>
+
+<dialog id="hf-files" class="dialog wide">
+  <header class="card-head">
+    <span class="tile">📄</span><h2 id="hf-files-title">Fichiers</h2>
+    <span class="spacer"></span>
+    <a class="link" id="hf-files-link" href="#" target="_blank" rel="noreferrer">Ouvrir sur HuggingFace ↗</a>
+  </header>
+  <div class="row">
+    <span class="muted" id="hf-files-meta"></span>
+    <span class="spacer"></span>
+    <button class="btn btn-small" id="hf-select-all">Tout</button>
+    <button class="btn btn-small" id="hf-select-none">Aucun</button>
+    <button class="btn btn-small" id="hf-select-roc">Recommandés</button>
+  </div>
+  <ul class="file-list" id="hf-file-list"></ul>
+  <div class="row">
+    <label class="field-label" for="hf-subdir">Sous-dossier</label>
+    <input class="input" id="hf-subdir" placeholder="nom du dépôt">
+    <span class="spacer"></span>
+    <span class="muted" id="hf-total">0 fichier</span>
+    <button class="btn" id="hf-files-cancel">Annuler</button>
+    <button class="btn btn-primary" id="hf-download">Télécharger</button>
+  </div>
+</dialog>
+
+<section class="card" id="model-detail-card" hidden>
+  <header class="card-head"><span class="tile">🧩</span><h2 id="model-detail-title">Modèle</h2></header>
+  <p class="muted" id="model-detail-path"></p>
+  <div class="row">
+    <button class="btn btn-primary" id="model-use">Assigner à l'instance</button>
+    <button class="btn" id="model-start">Assigner et démarrer</button>
+    <a class="btn" id="model-config" href="#">Configurer…</a>
+  </div>
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script>
+window.INSTANCE_ID = "{{ current.id if current else '1' }}";
+</script>
+<script src="/static/models.js"></script>
+<script src="/static/hf.js"></script>
+{% endblock %}

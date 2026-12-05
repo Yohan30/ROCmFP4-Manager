@@ -1,0 +1,71 @@
+{% extends "base.html" %}
+{% set active = 'keys' %}
+{% block title %}API keys — ROCmFP4 Manager{% endblock %}
+
+{% block content %}
+<section class="card">
+  <header class="card-head"><span class="tile">🔑</span><h2>Accès multi-clés</h2></header>
+  <label class="row" style="cursor:pointer">
+    <input type="checkbox" id="keys-enabled">
+    <span>Activer les clés API nommées (globales à tous les serveurs)</span>
+  </label>
+  <p class="muted" style="margin-top:8px">
+    Les clés sont vérifiées par l'adaptateur Responses, sur le port du serveur + 1.
+    Elles sont <strong>globales</strong> : stockées une seule fois, valables pour
+    <strong>tous les modèles et toutes les instances</strong> — changer de modèle ne
+    demande jamais de régénérer une clé. <code>/health</code> reste libre.
+  </p>
+</section>
+
+<section class="card">
+  <header class="card-head"><span class="tile">🌐</span><h2>Accès aux API</h2></header>
+  <div class="row">
+    <span class="muted">URL d'accès (port + 1) :</span>
+    <input class="input mono" id="keys-url" readonly>
+    <button class="btn btn-small" id="keys-url-copy">Copier</button>
+  </div>
+</section>
+
+<section class="card">
+  <header class="card-head">
+    <span class="tile">🗝️</span><h2>Clés</h2>
+    <span class="spacer"></span>
+    <button class="btn btn-small" id="keys-refresh">Rafraîchir</button>
+  </header>
+  <table class="table" id="keys-table">
+    <thead><tr><th>Nom</th><th>Clé</th><th>Créée</th><th>État</th><th></th></tr></thead>
+    <tbody><tr><td colspan="5" class="muted">Chargement…</td></tr></tbody>
+  </table>
+  <div class="row" style="margin-top:12px">
+    <input class="input" id="keys-name" placeholder="Nom de la clé (client ou appareil)">
+    <button class="btn btn-primary" id="keys-create">Nouvelle clé</button>
+  </div>
+</section>
+
+<dialog id="key-dialog" class="dialog">
+  <header class="card-head">
+    <span class="tile">✅</span><h2>Clé créée</h2>
+    <span class="spacer"></span>
+    <button class="btn btn-small" id="key-dialog-close">Fermer</button>
+  </header>
+  <p class="muted" id="key-dialog-note"></p>
+  <label class="field">
+    <span class="field-label">Clé</span>
+    <div class="row">
+      <input class="input mono" id="key-dialog-key" readonly>
+      <button class="btn btn-small" id="key-dialog-copy-key">Copier</button>
+    </div>
+  </label>
+  <label class="field">
+    <span class="field-label">URL d'accès</span>
+    <div class="row">
+      <input class="input mono" id="key-dialog-url" readonly>
+      <button class="btn btn-small" id="key-dialog-copy-url">Copier</button>
+    </div>
+  </label>
+</dialog>
+{% endblock %}
+
+{% block scripts %}
+<script src="/static/keys.js"></script>
+{% endblock %}

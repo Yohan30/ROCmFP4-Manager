@@ -1,0 +1,409 @@
+/* ROCmFP4 Manager — interface web.
+   Même direction visuelle que l'app Qt : graphite neutre, cartes anthracite,
+   titres cyan, action primaire indigo/violet. */
+
+:root {
+  --bg: #0b0b0e;
+  --card: #17171c;
+  --bg-soft: #121216;
+  --border: rgba(255, 255, 255, .13);
+  --border-strong: rgba(255, 255, 255, .20);
+  --text: #ececf1;
+  --muted: #9698a3;
+  --accent: #6366f1;
+  --accent2: #22d3ee;
+  --accent3: #a855f7;
+  --danger: #f87171;
+  --success: #34d399;
+  --radius: 16px;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 14px/1.5 "Inter", "Segoe UI", system-ui, sans-serif;
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+}
+
+/* --- barre d'onglets ------------------------------------------------- */
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 18px;
+  border-bottom: 1px solid var(--border);
+  background: rgba(11, 11, 14, .92);
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  backdrop-filter: blur(10px);
+}
+.tabs { display: flex; gap: 4px; }
+.tab {
+  padding: 14px 20px;
+  color: var(--muted);
+  text-decoration: none;
+  font-weight: 700;
+  border-bottom: 3px solid transparent;
+}
+.tab:hover { color: var(--text); }
+.tab.active { color: var(--text); border-bottom-color: var(--accent2); }
+.topbar-right { display: flex; gap: 12px; }
+.link { color: var(--accent2); text-decoration: none; font-size: 13px; }
+
+/* --- page ------------------------------------------------------------ */
+.page { padding: 18px 20px 40px; display: flex; flex-direction: column; gap: 16px; }
+.muted { color: var(--muted); }
+.spacer { flex: 1; }
+.row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+
+/* --- cartes ---------------------------------------------------------- */
+.card {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 16px;
+}
+.card-narrow { max-width: 520px; }
+.card-head { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
+.card-head h2 { margin: 0; font-size: 15px; color: var(--accent2); font-weight: 700; }
+.tile {
+  width: 26px; height: 26px;
+  display: inline-flex; align-items: center; justify-content: center;
+  border-radius: 8px;
+  background: linear-gradient(135deg, var(--accent), var(--accent2));
+  font-size: 14px;
+}
+
+/* --- instances ------------------------------------------------------- */
+.instance-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.chip {
+  display: inline-flex; align-items: center; gap: 8px;
+  padding: 7px 14px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--text);
+  text-decoration: none;
+  font-size: 13px;
+  max-width: 320px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chip:hover { border-color: var(--accent2); }
+.chip-active { border-color: var(--accent); background: rgba(99, 102, 241, .12); }
+.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+.dot-on { background: var(--success); box-shadow: 0 0 8px var(--success); }
+
+/* --- statuts --------------------------------------------------------- */
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; }
+.stat { display: flex; flex-direction: column; gap: 2px; }
+.stat-label { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .05em; }
+.stat-value { font-weight: 600; }
+#state-indicator.running { color: var(--success); }
+#state-indicator.stopped { color: var(--danger); }
+
+.endpoints { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.endpoints code { color: var(--accent2); font-family: ui-monospace, monospace; font-size: 13px; }
+
+/* --- boutons --------------------------------------------------------- */
+.btn {
+  padding: 8px 16px;
+  border-radius: 10px;
+  border: 1px solid var(--border-strong);
+  background: var(--card);
+  color: var(--text);
+  font-weight: 600;
+  cursor: pointer;
+}
+.btn:hover:not(:disabled) { border-color: var(--accent2); background: #202027; }
+.btn:disabled { opacity: .45; cursor: not-allowed; }
+.btn-primary {
+  background: linear-gradient(135deg, var(--accent), var(--accent3));
+  border-color: var(--accent3);
+  color: #fff;
+}
+.btn-small { padding: 5px 10px; font-size: 12px; }
+
+.input {
+  flex: 1;
+  padding: 8px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-soft);
+  color: var(--text);
+  font: inherit;
+}
+.input:focus { outline: none; border-color: var(--accent); }
+
+/* --- logs ------------------------------------------------------------ */
+.logs {
+  margin: 0;
+  height: 320px;
+  overflow: auto;
+  padding: 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--bg-soft);
+  font-family: ui-monospace, monospace;
+  font-size: 12px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* --- sélecteur de fichiers ------------------------------------------ */
+.dialog {
+  min-width: 620px;
+  max-width: 860px;
+  background: var(--card);
+  color: var(--text);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  padding: 16px;
+}
+.dialog::backdrop { background: rgba(0, 0, 0, .6); }
+.fs-list { list-style: none; margin: 0; padding: 0; max-height: 52vh; overflow: auto; }
+.fs-list li {
+  padding: 8px 10px;
+  border-radius: 8px;
+  cursor: pointer;
+  font-family: ui-monospace, monospace;
+  font-size: 13px;
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+}
+.fs-list li:hover { background: #202027; }
+.fs-list .size { color: var(--muted); font-size: 12px; }
+
+.error { color: var(--danger); }
+
+/* --- barre d'état ---------------------------------------------------- */
+.statusbar {
+  margin-top: auto;
+  display: flex;
+  justify-content: space-between;
+  padding: 8px 18px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-soft);
+  color: var(--muted);
+  font-size: 12px;
+}
+
+/* --- formulaires ------------------------------------------------------ */
+.form-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 14px 22px;
+}
+.field { display: flex; flex-direction: column; gap: 5px; }
+.field-label { font-weight: 600; font-size: 13px; }
+.field-help { color: var(--muted); font-size: 12px; }
+.mono { font-family: ui-monospace, monospace; font-size: 12.5px; }
+
+/* --- tableaux --------------------------------------------------------- */
+.table { width: 100%; border-collapse: collapse; }
+.table th {
+  text-align: left;
+  color: var(--muted);
+  font-size: 12px;
+  text-transform: uppercase;
+  letter-spacing: .05em;
+  padding: 8px;
+  border-bottom: 1px solid var(--border);
+}
+.table td { padding: 9px 8px; border-bottom: 1px solid var(--border); }
+.table tbody tr:hover { background: #202027; }
+.table tr.selected { background: rgba(99, 102, 241, .14); }
+.table .right { text-align: right; }
+
+.pill {
+  display: inline-block;
+  padding: 2px 10px;
+  border-radius: 999px;
+  font-size: 11px;
+  border: 1px solid var(--border-strong);
+  color: var(--muted);
+}
+.pill.ok { color: var(--success); border-color: rgba(52, 211, 153, .4); }
+.pill.off { color: var(--danger); border-color: rgba(248, 113, 113, .4); }
+.btn.danger { color: var(--danger); border-color: rgba(248, 113, 113, .35); }
+.btn.danger:hover { border-color: var(--danger); }
+
+/* --- panneau de logs : hauteur réglable, agrandissement, plein écran --- */
+.log-card {
+  display: flex;
+  flex-direction: column;
+  /* Hauteur explicite : sans elle, la carte se dimensionne sur tout le
+     contenu et les logs ne défilent plus. */
+  height: 340px;
+  min-height: 180px;
+  position: relative;
+}
+.log-card .logs {
+  flex: 1 1 0;
+  min-height: 0;
+}
+.resize-handle {
+  position: absolute;
+  /* À l'intérieur de la carte : posée au-dessus (top négatif), la poignée
+     passait sous la carte précédente et ne recevait pas les clics. */
+  top: 0;
+  left: 12px;
+  right: 12px;
+  height: 12px;
+  cursor: row-resize;
+  border-radius: 6px;
+  background: transparent;
+  z-index: 5;
+}
+.log-card .card-head { margin-top: 6px; }
+.resize-handle::after {
+  content: "";
+  position: absolute;
+  top: 5px;
+  left: 45%;
+  width: 10%;
+  height: 3px;
+  border-radius: 2px;
+  background: var(--border-strong);
+}
+.resize-handle:hover::after,
+.resize-handle.dragging::after {
+  background: var(--accent2);
+}
+body.log-resizing { cursor: row-resize; user-select: none; }
+
+/* Repli en plein écran quand l'API Fullscreen n'est pas disponible */
+body.logs-fullscreen .page > *:not(#log-card) { display: none; }
+body.logs-fullscreen .statusbar { display: none; }
+body.logs-fullscreen #log-card { height: calc(100vh - 120px); }
+.log-card:fullscreen {
+  background: var(--bg);
+  padding: 16px;
+  height: 100vh;
+  border-radius: 0;
+}
+.log-card:fullscreen::backdrop { background: var(--bg); }
+
+/* Étiquette « API key » sur les endpoints protégés */
+.pill.key {
+  color: var(--warning);
+  border-color: rgba(251, 191, 36, .45);
+  background: rgba(251, 191, 36, .10);
+  margin-left: 6px;
+}
+.pill.free {
+  color: var(--muted);
+  margin-left: 6px;
+}
+
+/* --- onglet Chat ------------------------------------------------------ */
+.chat-card { display: flex; flex-direction: column; gap: 12px; }
+.chat-hint { margin: 0; font-size: 13px; }
+.chat-log {
+  height: calc(100vh - 400px);
+  min-height: 240px;
+  overflow: auto;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--bg-soft);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.msg { max-width: 82%; padding: 9px 13px; border-radius: 12px; white-space: pre-wrap; }
+.msg-user { align-self: flex-end; background: rgba(99, 102, 241, .22); border: 1px solid rgba(99, 102, 241, .35); }
+.msg-assistant { align-self: flex-start; background: var(--card); border: 1px solid var(--border); }
+.msg-body { font-size: 13.5px; line-height: 1.55; }
+.tool-line {
+  align-self: flex-start;
+  max-width: 92%;
+  padding: 6px 10px;
+  border-radius: 8px;
+  font-family: ui-monospace, monospace;
+  font-size: 12px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.tool-call { background: rgba(251, 191, 36, .10); border-left: 3px solid var(--warning); color: var(--warning); }
+.tool-result { background: rgba(255, 255, 255, .03); border-left: 3px solid var(--border-strong); color: var(--muted); }
+.tool-notice { color: var(--muted); }
+.tool-error { background: rgba(248, 113, 113, .10); border-left: 3px solid var(--danger); color: var(--danger); }
+.chat-input-row { display: flex; gap: 10px; align-items: flex-end; }
+.chat-input { flex: 1; resize: vertical; font-family: inherit; }
+
+/* --- HuggingFace : recherche, fichiers, téléchargements ---------------- */
+.chip-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.chip-toggle { cursor: pointer; user-select: none; }
+.chip-row .chip.chip-active {
+  border-color: var(--accent); background: rgba(99, 102, 241, .16);
+  color: var(--text);
+}
+.toggle { font-size: 13px; color: var(--muted); }
+.toggle input { accent-color: var(--accent); }
+.input-tiny { width: 92px; }
+.prompt-area {
+  width: 100%; min-height: 130px; resize: vertical;
+  font-family: ui-monospace, monospace; font-size: 12.5px; line-height: 1.5;
+}
+.scroll-area { max-height: 46vh; overflow: auto; margin: 10px 0; }
+.pill.rocm { color: #ff8a3d; border-color: rgba(255, 138, 61, .45); }
+.strong { font-weight: 700; color: var(--accent2); }
+.small { font-size: 12px; }
+
+.dialog.wide { width: min(920px, 92vw); }
+.file-list {
+  list-style: none; margin: 0; padding: 0; max-height: 46vh; overflow: auto;
+  display: flex; flex-direction: column; gap: 4px;
+}
+.file-row {
+  display: grid; grid-template-columns: 22px 1fr auto auto; align-items: center;
+  gap: 10px; padding: 7px 10px; border-radius: 10px; cursor: pointer;
+  border: 1px solid transparent;
+}
+.file-row:hover { background: #202027; }
+.file-row.selected { background: rgba(99, 102, 241, .16); border-color: rgba(99, 102, 241, .45); }
+.file-row input { accent-color: var(--accent); }
+.file-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.file-row .size { color: var(--muted); font-size: 12px; min-width: 74px; text-align: right; }
+
+.dl-list { display: flex; flex-direction: column; gap: 12px; }
+.dl-row {
+  border: 1px solid var(--border); border-radius: 12px; padding: 10px 12px;
+  background: var(--bg-soft);
+}
+.dl-row.state-done { border-color: rgba(52, 211, 153, .35); }
+.dl-row.state-error { border-color: rgba(248, 113, 113, .45); }
+.dl-head { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
+.dl-head .mono { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dl-state { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; }
+.dl-speed { font-variant-numeric: tabular-nums; color: var(--accent2); min-width: 92px; text-align: right; }
+.dl-actions { display: flex; gap: 8px; margin-top: 8px; }
+
+.bar { height: 8px; border-radius: 999px; background: rgba(255, 255, 255, .08); overflow: hidden; }
+.bar-fill {
+  height: 100%; border-radius: 999px;
+  background: linear-gradient(90deg, var(--accent), var(--accent3));
+  transition: width .3s ease;
+}
+
+/* --- Bench : barres comparatives et progression par agent ------------- */
+.bench-chart { display: flex; flex-direction: column; gap: 8px; margin: 14px 0 4px; }
+.chart-row {
+  display: grid; grid-template-columns: 52px 1fr 92px 190px; align-items: center; gap: 10px;
+}
+.chart-label { color: var(--muted); font-variant-numeric: tabular-nums; }
+.chart-value { font-weight: 700; color: var(--accent2); font-variant-numeric: tabular-nums; }
+.agent-bars { display: flex; flex-direction: column; gap: 8px; margin: 12px 0; }
+.agent-row { display: grid; grid-template-columns: 78px 1fr 340px; align-items: center; gap: 10px; }
+.agent-name { color: var(--muted); font-size: 13px; }
+.agent-value { font-size: 12px; font-variant-numeric: tabular-nums; }
+.control-port { margin-bottom: 12px; }
+.port-input { width: 110px; }

@@ -1,0 +1,132 @@
+{% extends "base.html" %}
+{% set active = 'bench' %}
+{% block title %}Bench — ROCmFP4 Manager{% endblock %}
+
+{% block content %}
+<div class="instance-bar">
+  <span class="muted">Instance :</span>
+  {% for inst in instances %}
+    <a class="chip {% if current and inst.id == current.id %}chip-active{% endif %}"
+       href="/bench?instance={{ inst.id }}"
+       title="{{ inst.name }} — port {{ inst.port }} — {{ inst.model or 'aucun modèle' }}">
+      {{ inst.label }}
+      <span class="dot {% if inst.running %}dot-on{% endif %}"></span>
+    </a>
+  {% endfor %}
+</div>
+
+{% if current %}
+<p class="muted" id="bench-target">
+  Mesures HTTP contre <span class="mono">{{ current.label }}</span>
+  (port {{ current.port }}) — le moteur doit tourner.
+</p>
+
+<section class="card" id="quick-card">
+  <header class="card-head">
+    <span class="tile">⚡</span><h2>Latence &amp; débit</h2>
+    <span class="spacer"></span>
+    <span class="muted" id="quick-status"></span>
+  </header>
+  <div class="row">
+    <span class="field-label">Tailles de prompt</span>
+    <div class="chip-row" id="quick-sizes">
+      <button class="chip chip-toggle" data-size="2048">2 k</button>
+      <button class="chip chip-toggle chip-active" data-size="8192">8 k</button>
+      <button class="chip chip-toggle" data-size="32768">32 k</button>
+      <button class="chip chip-toggle" data-size="65536">64 k</button>
+      <button class="chip chip-toggle" data-size="131072">128 k</button>
+      <input class="input input-tiny" id="quick-custom" type="number" min="64" max="262144"
+             step="1024" placeholder="perso">
+    </div>
+  </div>
+  <p class="muted small" style="margin:0">
+    Chaque passe envoie un prompt unique : le cache de préfixe du moteur ne peut
+    pas resservir la mesure précédente (sinon le préremplissage annoncé serait faux).
+  </p>
+  <div class="row">
+    <label class="field-label" for="quick-tokens">Jetons générés</label>
+    <input class="input input-tiny" id="quick-tokens" type="number" min="16" max="8192" value="128">
+    <label class="field-label" for="quick-runs">Passes</label>
+    <input class="input input-tiny" id="quick-runs" type="number" min="1" max="5" value="2">
+    <label class="row toggle"><input type="checkbox" id="quick-nothink" checked> Thinking off</label>
+    <span class="spacer"></span>
+    <button class="btn btn-primary" id="quick-run">Lancer</button>
+    <button class="btn danger" id="quick-stop" disabled>Stop</button>
+  </div>
+  <div class="bench-chart" id="quick-chart"></div>
+  <div class="scroll-area">
+    <table class="table" id="quick-table">
+      <thead>
+        <tr><th>Prompt</th><th>Passe</th><th class="right">Jetons prompt</th>
+            <th class="right">TTFT</th><th class="right">Préremplissage</th>
+            <th class="right">Décodage</th><th class="right">Durée</th></tr>
+      </thead>
+      <tbody><tr><td colspan="7" class="muted">Aucune mesure.</td></tr></tbody>
+    </table>
+  </div>
+  <div class="row">
+    <span class="muted" id="quick-summary"></span>
+    <span class="spacer"></span>
+    <button class="btn btn-small" id="quick-export">Exporter CSV</button>
+  </div>
+</section>
+
+<section class="card" id="agents-card">
+  <header class="card-head">
+    <span class="tile">🤖</span><h2>Agents concurrents <span class="muted">— remplissage du KV</span></h2>
+    <span class="spacer"></span>
+    <span class="muted" id="agents-status"></span>
+  </header>
+  <p class="muted">
+    N clients discutent en parallèle ; chaque tour ajoute sa réponse à
+    l'historique, donc le contexte grandit tour après tour jusqu'à la cible.
+    Le moteur doit être lancé avec un nombre de slots (parallélisme) ≥ au nombre
+    d'agents.
+  </p>
+  <div class="row">
+    <label class="field-label" for="agents-count">Agents</label>
+    <input class="input input-tiny" id="agents-count" type="number" min="1" max="8" value="2">
+    <label class="field-label" for="agents-ctx">Contexte / agent</label>
+    <input class="input input-tiny" id="agents-ctx" type="number" min="1024" max="262144"
+           step="1024" value="32768">
+    <label class="field-label" for="agents-tokens">Jetons / tour</label>
+    <input class="input input-tiny" id="agents-tokens" type="number" min="32" max="8192" value="1024">
+    <label class="field-label" for="agents-turns">Tours</label>
+    <input class="input input-tiny" id="agents-turns" type="number" min="1" max="4096" value="4">
+    <label class="row toggle"><input type="checkbox" id="agents-nothink" checked> Thinking off</label>
+  </div>
+  <textarea class="input prompt-area" id="agents-prompt" rows="8"
+            spellcheck="false">{{ agent_prompt }}</textarea>
+  <div class="row">
+    <span class="spacer"></span>
+    <button class="btn btn-primary" id="agents-run">Lancer le test</button>
+    <button class="btn danger" id="agents-stop" disabled>Stop</button>
+  </div>
+  <div class="agent-bars" id="agent-bars"></div>
+  <div class="scroll-area">
+    <table class="table" id="agents-table">
+      <thead>
+        <tr><th>Agent</th><th class="right">Tours</th><th class="right">TTFT</th>
+            <th class="right">Durée</th><th class="right">Décodage</th>
+            <th class="right">Jetons</th><th class="right">Contexte</th><th>Erreur trouvée</th></tr>
+      </thead>
+      <tbody><tr><td colspan="8" class="muted">Aucun test lancé.</td></tr></tbody>
+    </table>
+  </div>
+  <div class="row">
+    <span class="muted" id="agents-summary"></span>
+    <span class="spacer"></span>
+    <button class="btn btn-small" id="agents-export">Exporter CSV</button>
+  </div>
+</section>
+{% else %}
+<p class="muted">Aucune instance configurée.</p>
+{% endif %}
+{% endblock %}
+
+{% block scripts %}
+<script>
+  window.BENCH_INSTANCE = "{{ current.id if current else '' }}";
+</script>
+<script src="/static/bench.js"></script>
+{% endblock %}

@@ -1,0 +1,126 @@
+{% extends "base.html" %}
+{% set active = 'server' %}
+{% block title %}Server — ROCmFP4 Manager{% endblock %}
+
+{% block content %}
+<div class="instance-bar">
+  <span class="muted">Instance :</span>
+  {% for inst in instances %}
+    <a class="chip {% if current and inst.id == current.id %}chip-active{% endif %}"
+       href="/server?instance={{ inst.id }}"
+       title="{{ inst.name }} — port {{ inst.port }} — {{ inst.model or 'aucun modèle' }}">
+      {{ inst.label }}
+      <span class="dot {% if inst.running %}dot-on{% endif %}"></span>
+    </a>
+  {% endfor %}
+  <button class="btn btn-small" id="add-instance" title="Créer une nouvelle instance">+ Instance</button>
+</div>
+
+{% if current %}
+<section class="card" id="card-status">
+  <header class="card-head"><span class="tile">🖥️</span><h2>Server Status</h2></header>
+  <div class="grid">
+    <div class="stat">
+      <span class="stat-label">État</span>
+      <span class="stat-value" id="state-indicator">
+        {% if current.running %}● Running{% else %}● Stopped{% endif %}
+      </span>
+    </div>
+    <div class="stat"><span class="stat-label">PID</span>
+      <span class="stat-value" id="state-pid">{{ current.pid or '—' }}</span></div>
+    <div class="stat"><span class="stat-label">Adaptateur</span>
+      <span class="stat-value" id="state-adapter">{{ current.port + 1 }}</span></div>
+    <div class="stat"><span class="stat-label">Modèle</span>
+      <span class="stat-value" id="state-model">{{ current.model or '—' }}</span></div>
+    <div class="stat"><span class="stat-label">Décodage</span>
+      <span class="stat-value" id="state-tps">{{ current.tokens_per_sec }} t/s</span></div>
+    <div class="stat"><span class="stat-label">Dernier prefill</span>
+      <span class="stat-value" id="state-prefill">{{ current.last_prefill_s }} s</span></div>
+  </div>
+</section>
+
+<section class="card">
+  <header class="card-head"><span class="tile">🌐</span><h2>API Endpoints</h2></header>
+  {# Adresse d'appel : celle par laquelle on a joint l'interface, c'est-à-dire
+     l'IP du serveur sur le réseau — utilisable depuis n'importe quel poste. #}
+  {% set engine_host = request.url.hostname %}
+  {% set chat_key = current.requires_key %}
+  {% set resp_key = named_keys %}
+  <ul class="endpoints">
+    <li>Chat Completions <code>http://{{ engine_host }}:{{ current.port }}/v1/chat/completions</code>
+      {% if chat_key %}<span class="pill key">API key</span>{% endif %}</li>
+    <li>Responses <code>http://{{ engine_host }}:{{ current.port + 1 }}/v1/responses</code>
+      {% if resp_key %}<span class="pill key">API key</span>{% endif %}</li>
+    <li>Health <code>http://{{ engine_host }}:{{ current.port }}/health</code>
+      <span class="pill free">libre</span></li>
+  </ul>
+  {% if chat_key or resp_key %}
+  <p class="muted">
+    {% if resp_key %}Les clés nommées sont actives : envoyer
+      <code>Authorization: Bearer &lt;clé&gt;</code> ou <code>x-api-key: &lt;clé&gt;</code>
+      (une clé par client, globale à tous les modèles, à créer dans l'onglet
+      <a class="link" href="/keys">API keys</a>).
+    {% endif %}
+    {% if chat_key %}Cette instance exige aussi sa propre clé sur le port du moteur.{% endif %}
+  </p>
+  {% endif %}
+</section>
+
+<section class="card">
+  <header class="card-head"><span class="tile">⚙️</span><h2>Controls</h2></header>
+  <div class="row control-port">
+    <label class="field-label" for="port-input">Port LAN</label>
+    <input class="input port-input" id="port-input" type="number" min="1024" max="65535"
+           value="{{ current.port }}" data-instance="{{ current.id }}"
+           title="Port d'écoute du moteur — modifiable, doublons autorisés entre instances">
+    <button class="btn btn-small" id="port-apply">Appliquer</button>
+    <span class="field-help" id="port-help">Adaptateur sur {{ current.port + 1 }} · doublons autorisés</span>
+  </div>
+  <div class="row">
+    <button class="btn btn-primary" data-action="start" data-instance="{{ current.id }}"
+            {% if current.running %}disabled{% endif %}>Start</button>
+    <button class="btn" data-action="stop" data-instance="{{ current.id }}"
+            {% if not current.running %}disabled{% endif %}>Stop</button>
+    <button class="btn" data-action="restart" data-instance="{{ current.id }}"
+            {% if not current.running %}disabled{% endif %}>Restart</button>
+    <button class="btn" id="pick-model" data-instance="{{ current.id }}">Choisir un modèle…</button>
+    <span class="spacer"></span>
+    <button class="btn danger" id="delete-instance"
+            data-instance="{{ current.id }}" data-label="{{ current.label }}">Supprimer l'instance</button>
+    <span class="muted" id="action-feedback"></span>
+  </div>
+</section>
+
+<section class="card log-card" id="log-card">
+  {# Poignée de redimensionnement : hauteur mémorisée par navigateur #}
+  <div class="resize-handle" id="log-resize" title="Glisser pour ajuster la hauteur"></div>
+  <header class="card-head">
+    <span class="tile">📜</span><h2>Server Logs</h2>
+    <span class="spacer"></span>
+    <button class="btn btn-small" id="log-maximize" title="Doubler la hauteur du panneau">Agrandir</button>
+    <button class="btn btn-small" id="log-fullscreen" title="Afficher les logs en plein écran">Plein écran</button>
+    <button class="btn btn-small" id="log-clear">Clear</button>
+  </header>
+  <pre class="logs" id="logs" data-instance="{{ current.id }}"></pre>
+</section>
+
+<!-- Sélecteur de fichiers : toujours les fichiers du serveur -->
+<dialog id="fs-dialog" class="dialog">
+  <header class="card-head">
+    <span class="tile">📂</span><h2>Fichiers du serveur</h2>
+    <span class="spacer"></span>
+    <button class="btn btn-small" id="fs-close">Fermer</button>
+  </header>
+  <p class="muted" id="fs-path">…</p>
+  <ul class="fs-list" id="fs-list"></ul>
+</dialog>
+{% else %}
+<p class="muted">Aucune instance configurée.</p>
+{% endif %}
+{% endblock %}
+
+{% block scripts %}
+<script>
+  window.SERVER_INSTANCE = "{{ current.id if current else '' }}";
+</script>
+{% endblock %}

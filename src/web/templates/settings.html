@@ -1,0 +1,57 @@
+{% extends "base.html" %}
+{% set active = 'settings' %}
+{% block title %}Settings — ROCmFP4 Manager{% endblock %}
+
+{% block content %}
+{% for section_name, rows in groups %}
+<section class="card">
+  <header class="card-head"><span class="tile">🔧</span><h2>{{ section_name }}</h2></header>
+  <div class="form-grid">
+    {% for field in rows %}
+      {% set key = field[0] %}
+      {% set label = field[1] %}
+      {% set kind = field[2] %}
+      {% set options = field[4] %}
+      {% set help = field[5] %}
+      <label class="field">
+        <span class="field-label">{{ label }}</span>
+        {% if kind == 'select' %}
+          <select class="input" name="{{ key }}">
+            {% for value, text in options %}
+              <option value="{{ value }}"
+                {% if values.get(key)|string == value|string %}selected{% endif %}>{{ text }}</option>
+            {% endfor %}
+          </select>
+        {% elif kind == 'bool' %}
+          <input type="checkbox" name="{{ key }}" {% if values.get(key) %}checked{% endif %}>
+        {% elif kind == 'int' %}
+          <input class="input" type="number" name="{{ key }}" value="{{ values.get(key, '') }}">
+        {% elif kind == 'password' %}
+          <input class="input" type="password" name="{{ key }}" value=""
+                 autocomplete="new-password"
+                 placeholder="{% if values.get(key ~ '_set') %}déjà défini (laisser vide pour garder){% else %}non défini{% endif %}">
+        {% else %}
+          <input class="input" type="text" name="{{ key }}" value="{{ values.get(key, '') }}">
+        {% endif %}
+        <span class="field-help">{{ help }}</span>
+      </label>
+    {% endfor %}
+  </div>
+</section>
+{% endfor %}
+
+<section class="card">
+  <div class="row">
+    <button class="btn btn-primary" id="settings-save">Enregistrer</button>
+    <span class="muted" id="settings-feedback"></span>
+  </div>
+  <p class="muted" style="margin-top:10px">
+    Le mot de passe web et l'écoute <code>0.0.0.0</code> ne prennent effet qu'au
+    redémarrage du service web.
+  </p>
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script src="/static/settings.js"></script>
+{% endblock %}

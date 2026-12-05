@@ -34,6 +34,68 @@ DEFAULT_PROFILES = {
         "build_dir": "build-strix-rocmfp4",
         "label": "ROCmFPX v2 (Laguna DFlash fixes)",
     },
+    "rocm-lean": {
+        "repo_url": "https://github.com/charlie12345/ROCmFPX.git",
+        "branch": "main",
+        "build_dir": "build-strix-rocmfp4-lean",
+        "label": "ROCm Lean (HIP-only, Laguna optimized)",
+        # Build HIP-only optimisé pour les quants ROCmFP4 STRIX_LEAN (Laguna-S, etc.)
+        # DFlash speculative decoding compatible (nécessite main récent, pas le vieux commit 3edc3d3)
+        # Référence: kingjones777/Laguna-S-2.1-Q4_0_ROCMFP4_STRIX_LEAN-GGUF
+        "cmake_flags": [
+            "-DGGML_HIP=ON",
+            "-DGPU_TARGETS=gfx1151",
+            "-DGGML_HIP_ROCWMMA_FATTN=ON",
+            "-DGGML_HIP_NO_VMM=ON",
+            "-DGGML_HIP_MMQ_MFMA=ON",
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DGGML_VULKAN=OFF",
+            "-DLLAMA_BUILD_WEBUI=OFF",
+        ],
+        "cmake_build_jobs": 4,  # -j 4 recommandé pour 128GB Strix; éviter -j32
+    },
+    "muse-glimmer": {
+        "repo_url": "https://github.com/charlie12345/ROCmFPX.git",
+        # Base = commit 00d54526e24e3aba4c76474e3147cbf9c7cc034c
+        # + patch ROCmFPX-Muse-Glimmer.patch (vmlinux/Muse-Glimmer-30B-ROCmFPX-GGUF).
+        # Le patch DOIT être appliqué sur ce commit exact avant tout build :
+        #   git checkout 00d54526e24e3aba4c76474e3147cbf9c7cc034c
+        #   git apply ROCmFPX-Muse-Glimmer.patch
+        # Ne PAS lancer "Update" sur ce profil (git pull écraserait le patch).
+        "branch": "main",
+        "build_script": "scripts/build-strix-rocmfp4-mtp.sh",
+        "build_dir": "build-muse-rocmfpx",
+        "label": "Muse Glimmer (ROCmFP4/FP8 + DFlash)",
+    },
+    "q38rocm": {
+        "repo_url": "https://github.com/julianmb/q38rocm.git",
+        "branch": "main",
+        # build_engine.sh clone ROCmFPX (commit épinglé 0fc9568e) dans engine/src
+        # et installe les binaires dans engine/bin (d'où build_dir = engine).
+        "build_script": "build_engine.sh",
+        "build_dir": "engine",
+        "label": "q38rocm (Qwen 3.8 27B ROCmFP4_FAST)",
+    },
+    "dflash-ds4": {
+        "repo_url": "https://github.com/GeometricAGI/geo-lucebox.git",
+        "branch": "feat/qtype106-down-surface",
+        "build_dir": "server/build",
+        "binary": "dflash_server",
+        "bin_subdir": "",
+        "label": "DFlash (DeepSeek V4 ROCmFP3 HIP)",
+        # HIP-only pour l'iGPU gfx1151. -no-pie requis : erreur de relocalisation
+        # R_X86_64_32S au link sur Fedora (PIE par défaut) sinon.
+        "cmake_flags": [
+            "-S", "server",
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DDFLASH27B_GPU_BACKEND=hip",
+            "-DDFLASH27B_HIP_ARCHITECTURES=gfx1151",
+            "-DDFLASH27B_TESTS=OFF",
+            "-DCMAKE_EXE_LINKER_FLAGS=-no-pie",
+        ],
+        "cmake_build_target": "dflash_server",
+        "cmake_build_jobs": 16,
+    },
 }
 
 # Répertoire parent pour tous les profils
@@ -310,9 +372,17 @@ class ROCmFPXManager:
     # ------------------------------------------------------------------
 
     def build(self):
-        """Vérifie les dépendances puis lance la compilation pour le profil actif."""
+        """Vérifie les dépendances puis lance la compilation pour le profil actif.
+        
+        Supporte deux modes :
+        - build_script : exécute un script shell du dépôt (mode historique)
+        - cmake_flags  : lance cmake directement avec les flags fournis (mode inline)
+        """
         profile = self.get_profile()
-        build_script = profile.get("build_script", "scripts/build-strix-rocmfp4-mtp.sh")
+        cmake_flags = profile.get("cmake_flags", None)
+        build_script = profile.get("build_script", None)
+        build_dir_name = profile.get("build_dir", "build-strix-rocmfp4")
+        cmake_jobs = profile.get("cmake_build_jobs", 4)
 
         def task():
             self._notify("build_start", None)
@@ -331,6 +401,71 @@ class ROCmFPXManager:
             try:
                 env = os.environ.copy()
                 env["JOBS"] = str(os.cpu_count() or 16)
+
+                if cmake_flags:
+                    # --- Mode cmake inline (profils comme rocm-lean) ---
+                    build_dir = self.base_path / build_dir_name
+                    build_dir.mkdir(parents=True, exist_ok=True)
+
+                    self._notify("build_log", f"▶️ cmake -B {build_dir_name} ...")
+                    cmake_cmd = ["cmake", "-B", str(build_dir)] + cmake_flags
+                    self._notify("build_log", "  " + " ".join(cmake_cmd))
+
+                    process = subprocess.Popen(
+                        cmake_cmd,
+                        cwd=self.base_path,
+                        env=env,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        bufsize=1,
+                    )
+                    for line in process.stdout:
+                        line = line.strip()
+                        if line:
+                            self._notify("build_log", line)
+                    process.wait()
+                    if process.returncode != 0:
+                        self._notify("error", {
+                            "message": f"cmake configure failed (code {process.returncode}).\n"
+                                       "Check the logs above for details."
+                        })
+                        return
+
+                    self._notify("build_log", f"▶️ cmake --build {build_dir_name} -j {cmake_jobs} ...")
+                    build_cmd = ["cmake", "--build", str(build_dir), "-j", str(cmake_jobs)]
+                    cmake_target = profile.get("cmake_build_target", None)
+                    if cmake_target:
+                        build_cmd += ["--target", cmake_target]
+                    process = subprocess.Popen(
+                        build_cmd,
+                        cwd=self.base_path,
+                        env=env,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        bufsize=1,
+                    )
+                    for line in process.stdout:
+                        line = line.strip()
+                        if line:
+                            self._notify("build_log", line)
+                    process.wait()
+                    if process.returncode == 0:
+                        self._notify("build_done", None)
+                    else:
+                        self._notify("error", {
+                            "message": f"Build failed (code {process.returncode}).\n"
+                                       "Check the logs above for details."
+                        })
+                    return
+
+                # --- Mode script shell (profils historiques) ---
+                if not build_script:
+                    self._notify("error", {
+                        "message": "No build_script or cmake_flags defined for this profile."
+                    })
+                    return
 
                 script_path = self.base_path / build_script
                 if not script_path.exists():

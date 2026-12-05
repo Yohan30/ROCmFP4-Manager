@@ -1,20 +1,41 @@
 """Application principale PySide6."""
 
-import sys
 from pathlib import Path
+from typing import Optional
 
-from PySide6.QtWidgets import QApplication, QMessageBox
-from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QIcon, QPixmap, QFontDatabase, QFont
+from PySide6.QtWidgets import (
+    QApplication, QMessageBox, QAbstractSpinBox, QComboBox
+)
+from PySide6.QtCore import Qt, QTimer, QEvent, QObject
+from PySide6.QtGui import QIcon, QFontDatabase, QFont
 
 from src.utils.config import Config
-from src.utils.i18n import I18n, set_language
-from src.core.server_controller import ServerController
+from src.utils.i18n import set_language
+from src.core.server_manager import ServerManager
 from src.core.rocmfpx_manager import ROCmFPXManager
 from src.core.model_manager import ModelManager
 from src.core.autostart import AutostartManager
+from src.core import applog
 from src.ui.main_window import MainWindow
+from src.ui.theme import apply_theme
 from src.system_tray import SystemTray
+
+
+class _WheelGuard(QObject):
+    """Empêche la molette de modifier un champ sans clic.
+
+    Dans une zone défilante, Qt transmet l'événement de molette au widget sous
+    le curseur : un QSpinBox ou un QComboBox change alors de valeur et le
+    défilement s'arrête. Ces contrôles n'acceptent plus la molette tant qu'ils
+    n'ont pas le focus (clic préalable).
+    """
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Wheel and isinstance(obj, (QAbstractSpinBox, QComboBox)):
+            if not obj.hasFocus():
+                event.ignore()
+                return True
+        return False
 
 
 class ROCmFP4App(QApplication):
@@ -25,16 +46,20 @@ class ROCmFP4App(QApplication):
         self.setApplicationName("ROCmFP4 Manager")
         self.setOrganizationName("ROCmFP4")
         self.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
+        self._wheel_guard = _WheelGuard()
+        self.installEventFilter(self._wheel_guard)
 
         # Charger la police emoji pour le rendu des icônes
         self._load_emoji_font()
+
+        self.log = applog.setup()
+        self.log.info("---- démarrage de l'application ----")
 
         # Initialiser les services
         self.config = Config()
 
         # Appliquer le thème depuis la config
-        theme = self.config.get("theme", "dark")
-        self._apply_style(theme)
+        self._apply_style(self.config.get("theme", "dark"))
 
         # Icône globale de l'application
         self._icon_path = self._find_icon()
@@ -42,7 +67,7 @@ class ROCmFP4App(QApplication):
         self.setWindowIcon(app_icon)
         # Initialiser la langue depuis la config (défaut: anglais)
         set_language(self.config.get("language", "en"))
-        self.server = ServerController(self.config)
+        self.server_manager = ServerManager(self.config)
         self.rocmfpx = ROCmFPXManager(config=self.config)
         self.models_mgr = ModelManager(self.config.models_path)
         self.autostart = AutostartManager()
@@ -50,7 +75,7 @@ class ROCmFP4App(QApplication):
         # Icône
         # Fenêtre principale
         self.main_window = MainWindow(
-            self.config, self.server, self.rocmfpx,
+            self.config, self.server_manager, self.rocmfpx,
             self.models_mgr, self.autostart, self._icon_path
         )
 
@@ -65,15 +90,152 @@ class ROCmFP4App(QApplication):
         # Nettoyer le serveur à la fermeture
         self.aboutToQuit.connect(self.cleanup)
 
+        # Auto-démarrage : instances marquées « Démarrage automatique »
+        QTimer.singleShot(3000, self._restore_active_instances)
+
         # Vérifier et proposer maj ROCmFPX après 5s
         QTimer.singleShot(5000, self._check_rocmfpx_update)
 
     def cleanup(self):
-        """Arrête proprement le serveur, l'adaptateur et les processus au quitting."""
-        if hasattr(self, 'server'):
-            self.server.stop()  # stop() gère aussi l'adaptateur même si le serveur est déjà mort
+        """Arrête proprement les serveurs, les adaptateurs et les processus au quitting."""
+        if hasattr(self, "log"):
+            self.log.info("---- fermeture de l'application ----")
+        if hasattr(self, 'server_manager'):
+            self.server_manager.stop_all()
         if hasattr(self, 'system_tray'):
             self.system_tray.hide()
+
+    def _primary_controller(self):
+        """Retourne le premier contrôleur en cours d'exécution, sinon l'instance 1."""
+        for iid in self.server_manager.ids():
+            ctrl = self.server_manager.controller(iid)
+            if ctrl.is_running:
+                return ctrl
+        return self.server_manager.controller("1")
+
+    @staticmethod
+    def _port_available(port: int) -> bool:
+        """True si rien n'écoute déjà sur ce port (toutes interfaces).
+
+        ``SO_REUSEADDR`` est indispensable : sans lui, ``bind()`` échoue tant
+        qu'il reste des sockets en ``TIME_WAIT`` sur le port — typiquement
+        celles des connexions que le moteur vient de servir. L'autostart
+        s'abandonnait alors juste après l'arrêt d'un moteur. Un vrai
+        processus à l'écoute fait toujours échouer le bind.
+        """
+        import socket
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                sock.bind(("0.0.0.0", port))
+                return True
+            except OSError:
+                return False
+
+    def _autostart_instance(self, instance_id: str, inst: dict, reserved: set[int]) -> Optional[str]:
+        """Démarre une instance si son modèle et son port le permettent.
+
+        Retourne ``None`` si l'instance a démarré (ou tournait déjà), sinon la
+        raison de l'échec — tracée dans le log de l'instance et remontée à
+        l'utilisateur par ``_verify_autostart``.
+        """
+        model = (inst.get("last_model") or "").strip()
+        if not model:
+            self.log.warning("autostart %s: aucun modèle sélectionné", instance_id)
+            return "no model selected"
+        ctrl = self.server_manager.controller(instance_id)
+        if ctrl.is_running:
+            self.log.info("autostart %s: déjà en cours, rien à faire", instance_id)
+            return None
+        # Les instances partagent souvent le même port : une seule peut
+        # écouter à la fois, les suivantes sont ignorées.
+        port = int(inst.get("port", 1412))
+        if port in reserved:
+            self.log.warning("autostart %s: port %s déjà réservé par une instance démarrée avant",
+                             instance_id, port)
+            return f"port {port} already taken by an instance started earlier"
+        if not self._port_available(port):
+            self.log.warning("autostart %s: port %s occupé (moteur externe ou autre instance)",
+                             instance_id, port)
+            return f"port {port} already in use (external engine or another instance)"
+        try:
+            started = ctrl.start(
+                model,
+                inst.get("last_mtp_model", ""),
+                inst.get("last_mmproj_model", ""),
+            )
+        except Exception as e:  # moteur absent, modèle illisible, etc.
+            reason = f"{type(e).__name__}: {e}"
+        else:
+            if started:
+                reserved.add(port)
+                self.log.info("autostart %s: moteur lancé sur le port %s (%s)",
+                              instance_id, port, Path(model).name)
+                return None
+            reason = ctrl.last_error or "engine refused to start"
+        self.log.error("autostart %s: échec — %s", instance_id, reason)
+        ctrl.report_autostart_failure(reason)
+        return reason
+
+    def _restore_active_instances(self):
+        """Démarre au lancement les instances marquées « Démarrage automatique »."""
+        started: list[str] = []
+        failures: list[tuple[str, str]] = []
+        reserved: set[int] = set()
+
+        def _attempt(instance_id: str):
+            inst = self.config.get_instance(instance_id)
+            reason = self._autostart_instance(instance_id, inst, reserved)
+            if reason is None:
+                started.append(instance_id)
+            else:
+                failures.append((instance_id, reason))
+
+        for iid in self.config.autostart_instance_ids():
+            _attempt(iid)
+
+        # Compatibilité : ancien réglage global (instances actives à la fermeture)
+        if self.config.get("autostart_server", False):
+            for iid in self.server_manager.ids():
+                if iid in started or any(i == iid for i, _ in failures):
+                    continue
+                inst = self.config.get_instance(iid)
+                if inst.get("active", False):
+                    _attempt(iid)
+
+        if started or failures:
+            # Un moteur peut mourir juste après le spawn (VRAM insuffisante,
+            # binaire incompatible…) : on vérifie une fois la montée en charge
+            # passée, sinon l'échec reste invisible.
+            QTimer.singleShot(5000, lambda: self._verify_autostart(started, failures))
+
+    def _verify_autostart(self, started: list[str], failures: list[tuple[str, str]]):
+        """Contrôle que les moteurs lancés automatiquement tournent encore."""
+        for iid in started:
+            ctrl = self.server_manager.controller(iid)
+            if ctrl.is_running:
+                continue
+            reason = ctrl.last_failure_line() or "engine exited right after startup"
+            ctrl.report_autostart_failure(reason)
+            self.log.error("autostart %s: le moteur s'est arrêté juste après le démarrage — %s",
+                           iid, reason)
+            failures.append((iid, reason))
+
+        if not failures:
+            return
+        named = [
+            (self.config.instance_value(iid, "name", f"Instance {iid}"), reason)
+            for iid, reason in failures
+        ]
+        lines = [f"• {name}: {reason}" for name, reason in named]
+        box = QMessageBox(self.main_window)
+        box.setIcon(QMessageBox.Warning)
+        box.setWindowTitle("Autostart")
+        box.setText("Some instances marked for autostart did not start:")
+        box.setInformativeText("\n".join(f"• {name}: {reason[:140]}" for name, reason in named))
+        box.setDetailedText("\n".join(lines))
+        box.setAttribute(Qt.WA_DeleteOnClose, True)
+        box.open()
 
     def _find_icon(self) -> Path:
         """Cherche l'icône de l'application (PNG prioritaire, SVG fallback)."""
@@ -89,333 +251,37 @@ class ROCmFP4App(QApplication):
         return Path(__file__).parent.parent / "assets" / "icon.svg"
 
     def _load_emoji_font(self):
-        """Charge la police emoji système et la configure comme fallback."""
-        emoji_path = "/usr/share/fonts/google-noto-emoji-fonts/NotoEmoji-Regular.ttf"
-        if Path(emoji_path).exists():
-            font_id = QFontDatabase.addApplicationFont(emoji_path)
-            if font_id >= 0:
-                families = QFontDatabase.applicationFontFamilies(font_id)
-                if families:
-                    QFont.insertSubstitution("sans-serif", families[0])
+        """Enregistre des polices emoji/symboles monochromes en fallback.
 
-    def _darken(self, hex_color: str, factor: float = 1.2) -> str:
-        """Éclaircit ou assombrit une couleur hex."""
-        hex_color = hex_color.lstrip("#")
-        r, g, b = int(hex_color[:2], 16), int(hex_color[2:4], 16), int(hex_color[4:6], 16)
-        r = min(255, int(r * factor))
-        g = min(255, int(g * factor))
-        b = min(255, int(b * factor))
-        return f"#{r:02x}{g:02x}{b:02x}"
+        NB : la police couleur COLRv1 (Noto-COLRv1.ttf) fait planter Qt 6.11
+        lors du rendu de glyphes couleur ; on n'enregistre que des polices
+        monochromes (Symbola, Noto Emoji) en substitution pour les familles
+        sans-serif usuelles.
+        """
+        fallbacks = ["Symbola", "Noto Emoji"]
+        emoji_path = Path("/usr/share/fonts/google-noto-emoji-fonts/NotoEmoji-Regular.ttf")
+        if emoji_path.exists():
+            font_id = QFontDatabase.addApplicationFont(str(emoji_path))
+            if font_id >= 0:
+                for fam in QFontDatabase.applicationFontFamilies(font_id):
+                    if fam not in fallbacks:
+                        fallbacks.append(fam)
+        for family in ("Sans Serif", "sans-serif", "DejaVu Sans"):
+            for sub in fallbacks:
+                QFont.insertSubstitution(family, sub)
 
     def _apply_style(self, theme: str = "dark"):
-        """Applique le thème sombre ou clair."""
-        if theme == "light":
-            self._apply_light_theme()
-        else:
-            self._apply_dark_theme()
-
-    def _apply_dark_theme(self):
-        """Applique un thème sombre avec couleurs personnalisables."""
-        accent = self.config.get("accent_color", "#e94560")
-        bg = self.config.get("bg_color", "#1a1a2e")
-        bg2 = self._darken(bg, 1.8)
-        bg3 = self._darken(bg, 2.4)
-        text = "#e0e0e0"
-
-        self.setStyleSheet(f"""
-            QMainWindow, QWidget {{
-                background-color: {bg};
-                color: {text};
-            }}
-            QLabel {{
-                font-weight: bold;
-            }}
-            QGroupBox {{
-                border: 1px solid {bg3};
-                border-radius: 8px;
-                margin-top: 6px;
-                padding: 8px 10px 8px 10px;
-                font-weight: bold;
-                color: {accent};
-            }}
-            QGroupBox::title {{
-                subcontrol-origin: margin;
-                subcontrol-position: top left;
-                padding: 2px 8px;
-                background-color: {bg};
-            }}
-            QPushButton {{
-                background-color: {bg2};
-                color: {text};
-                border: 1px solid {bg3};
-                border-radius: 6px;
-                padding: 6px 16px;
-                font-size: 13px;
-                font-weight: bold;
-                text-align: center;
-            }}
-            QPushButton:hover {{
-                background-color: {bg3};
-                border-color: {accent};
-            }}
-            QPushButton:pressed {{
-                background-color: {bg};
-            }}
-            QPushButton:disabled {{
-                background-color: {bg};
-                color: #555;
-            }}
-            QLineEdit, QTextEdit, QSpinBox, QDoubleSpinBox, QComboBox {{
-                background-color: {bg2};
-                color: {text};
-                border: 1px solid {bg2};
-                border-radius: 4px;
-                padding: 4px 8px;
-            }}
-            QComboBox QAbstractItemView {{
-                background-color: {bg2};
-                color: {text};
-                selection-background-color: {accent};
-            }}
-            QTableWidget {{
-                background-color: {bg2};
-                color: {text};
-                border: 1px solid {bg2};
-                gridline-color: {bg3};
-                selection-background-color: {accent};
-            }}
-            QHeaderView::section {{
-                background-color: {bg};
-                color: {accent};
-                border: none;
-                padding: 6px;
-                font-weight: bold;
-            }}
-            QStatusBar {{
-                background-color: {bg};
-                color: {text};
-                border-top: 1px solid {bg2};
-            }}
-            QTabWidget::pane {{
-                border: none;
-                background-color: {bg};
-            }}
-            QTabBar::tab {{
-                background-color: {bg2};
-                color: #aaa;
-                border: none;
-                padding: 8px 16px;
-                margin-right: 2px;
-                font-weight: bold;
-            }}
-            QTabBar::tab:selected {{
-                background-color: {bg};
-                color: {accent};
-                border-bottom: 2px solid {accent};
-                font-weight: bold;
-            }}
-            QTabBar::tab:hover:!selected {{
-                background-color: {bg2};
-                color: {text};
-                font-weight: bold;
-            }}
-            QCheckBox::indicator {{
-                width: 18px;
-                height: 18px;
-                border-radius: 3px;
-                border: 2px solid #888;
-                background-color: #3a3a3a;
-            }}
-            QCheckBox::indicator:checked {{
-                background-color: {accent};
-                border-color: {accent};
-            }}
-            QProgressBar {{
-                border: 1px solid {bg2};
-                border-radius: 6px;
-                text-align: center;
-                color: {text};
-                background-color: {bg2};
-            }}
-            QProgressBar::chunk {{
-                background-color: {accent};
-            }}
-            QListWidget {{
-                background-color: {bg2};
-                color: {text};
-                border: 1px solid {bg2};
-            }}
-            QListWidget::item:selected {{
-                background-color: {accent};
-            }}
-            QScrollBar:vertical {{
-                background: {bg};
-                width: 10px;
-            }}
-            QScrollBar::handle:vertical {{
-                background: {bg3};
-                border-radius: 5px;
-            }}
-            QSplitter::handle {{
-                background-color: {bg2};
-            }}
-        """)
-
-    def _apply_light_theme(self):
-        """Applique un thème clair avec couleurs personnalisables."""
-        accent = self.config.get("accent_color", "#c0392b")
-        bg = self.config.get("bg_color", "#f5f5f5")
-        bg2 = "#e8e8e8"
-        bg3 = "#ddd"
-        text = "#333"
-
-        self.setStyleSheet(f"""
-            QMainWindow, QWidget {{
-                background-color: {bg};
-                color: {text};
-            }}
-            QLabel {{
-                font-weight: bold;
-            }}
-            QGroupBox {{
-                border: 1px solid #ccc;
-                border-radius: 8px;
-                margin-top: 6px;
-                padding: 8px 10px 8px 10px;
-                font-weight: bold;
-                color: {accent};
-            }}
-            QGroupBox::title {{
-                subcontrol-origin: margin;
-                subcontrol-position: top left;
-                padding: 2px 8px;
-                background-color: {bg};
-            }}
-            QPushButton {{
-                background-color: #e0e0e0;
-                color: {text};
-                border: 1px solid #bbb;
-                border-radius: 6px;
-                padding: 6px 16px;
-                font-size: 13px;
-                font-weight: bold;
-                text-align: center;
-            }}
-            QPushButton:hover {{
-                background-color: #d0d0d0;
-                border-color: {accent};
-            }}
-            QPushButton:pressed {{
-                background-color: #c0c0c0;
-            }}
-            QPushButton:disabled {{
-                background-color: {bg2};
-                color: #999;
-            }}
-            QLineEdit, QTextEdit, QSpinBox, QDoubleSpinBox, QComboBox {{
-                background-color: #fff;
-                color: {text};
-                border: 1px solid #ccc;
-                border-radius: 4px;
-                padding: 4px 8px;
-            }}
-            QComboBox QAbstractItemView {{
-                background-color: #fff;
-                color: {text};
-                selection-background-color: {accent};
-            }}
-            QTableWidget {{
-                background-color: #fff;
-                color: {text};
-                border: 1px solid #ccc;
-                gridline-color: {bg3};
-                selection-background-color: {accent};
-            }}
-            QHeaderView::section {{
-                background-color: {bg2};
-                color: {accent};
-                border: none;
-                padding: 6px;
-                font-weight: bold;
-            }}
-            QStatusBar {{
-                background-color: {bg};
-                color: {text};
-                border-top: 1px solid #ccc;
-            }}
-            QTabWidget::pane {{
-                border: none;
-                background-color: {bg};
-            }}
-            QTabBar::tab {{
-                background-color: #e0e0e0;
-                color: #666;
-                border: none;
-                padding: 8px 16px;
-                font-weight: bold;
-            }}
-            QTabBar::tab:selected {{
-                background-color: {bg};
-                color: {accent};
-                border-bottom: 2px solid {accent};
-                font-weight: bold;
-            }}
-            QTabBar::tab:hover:!selected {{
-                background-color: #d0d0d0;
-                font-weight: bold;
-            }}
-            QCheckBox::indicator {{
-                width: 18px;
-                height: 18px;
-                border-radius: 3px;
-                border: 2px solid #999;
-                background-color: #d0d0d0;
-            }}
-            QCheckBox::indicator:checked {{
-                background-color: {accent};
-                border-color: {accent};
-            }}
-            QProgressBar {{
-                border: 1px solid #ccc;
-                border-radius: 6px;
-                text-align: center;
-                background-color: #e0e0e0;
-            }}
-            QProgressBar::chunk {{
-                background-color: {accent};
-            }}
-            QScrollBar:vertical {{
-                background: #e0e0e0;
-                width: 10px;
-            }}
-            QScrollBar::handle:vertical {{
-                background: #bbb;
-                border-radius: 5px;
-            }}
-            QListWidget {{
-                background-color: #fff;
-                color: {text};
-                border: 1px solid #ccc;
-            }}
-            QListWidget::item:selected {{
-                background-color: {accent};
-            }}
-            QSplitter::handle {{
-                background-color: #ccc;
-            }}
-        """)
+        """Applique la feuille de style globale (voir ``src.ui.theme``)."""
+        return apply_theme(self.config)
 
     def _connect_systray(self):
         tray = self.system_tray
-        tray.action_open_chat.triggered.connect(
-            lambda: self._open_api_webui()
-        )
         tray.action_copy_api.triggered.connect(
-            lambda: self._copy_to_clipboard(self.config.api_url)
+            lambda: self._copy_to_clipboard(self._primary_controller().api_url)
         )
         tray.action_logs.triggered.connect(self._show_logs)
         tray.action_bench.triggered.connect(self._show_bench)
-        tray.action_stop.triggered.connect(self.server.stop)
+        tray.action_stop.triggered.connect(self._stop_all)
         tray.action_restart.triggered.connect(self._restart_server)
         tray.action_config.triggered.connect(self.show_window)
         tray.action_autostart.toggled.connect(self._toggle_autostart)
@@ -426,16 +292,23 @@ class ROCmFP4App(QApplication):
         tray.set_autostart_checked(self.autostart.is_app_autostart_enabled())
 
         # Connecter les events serveur
-        self.server.add_listener(self._on_server_event)
+        self.server_manager.add_listener(self._on_server_event)
 
-    def _on_server_event(self, event: str, data):
-        if event == "started":
-            model = data.get("model", "") if data else ""
-            self.system_tray.update_status("Server running", self.config.port, model)
-        elif event == "stopped":
-            self.system_tray.update_status("Server stopped", self.config.port)
+    def _stop_all(self):
+        self.server_manager.stop_all()
+
+    def _on_server_event(self, instance_id: str, event: str, data):
+        if event in ("started", "stopped"):
+            running = [iid for iid in self.server_manager.ids()
+                       if self.server_manager.controller(iid).is_running]
+            n = len(running)
+            if n == 0:
+                self.system_tray.update_status("Server stopped", "")
+            else:
+                ports = ", ".join(str(self.config.instance_value(i, "port", "")) for i in running)
+                self.system_tray.update_status(f"{n} running", f"ports {ports}")
         elif event == "error":
-            self.system_tray.update_status("Error", self.config.port)
+            self.system_tray.update_status("Error", "")
             self.system_tray.showMessage(
                 "ROCmFP4 Error", str(data.get("message", "")),
                 QIcon(str(self._icon_path)), 5000
@@ -448,9 +321,11 @@ class ROCmFP4App(QApplication):
     def _open_api_webui(self):
         """Ouvre l'interface web du serveur avec la clé API si nécessaire."""
         import webbrowser
-        url = self.config.api_url
-        api_key = self.config.get("api_key", "")
-        api_enabled = self.config.get("api_key_enabled", False)
+        ctrl = self._primary_controller()
+        url = ctrl.api_url
+        iid = ctrl.instance_id
+        api_key = self.config.instance_value(iid, "api_key", "")
+        api_enabled = self.config.instance_value(iid, "api_key_enabled", False)
         if api_enabled and api_key:
             url += f"?key={api_key}"
         webbrowser.open(url)
@@ -472,9 +347,11 @@ class ROCmFP4App(QApplication):
         self.show_window()
 
     def _restart_server(self):
-        model_path = self.config.get("last_model", "")
-        mtp_path = self.config.get("last_mtp_model", "")
-        self.server.restart(model_path, mtp_path)
+        ctrl = self._primary_controller()
+        iid = ctrl.instance_id
+        model_path = self.config.instance_value(iid, "last_model", "")
+        mtp_path = self.config.instance_value(iid, "last_mtp_model", "")
+        ctrl.restart(model_path, mtp_path)
 
     def _toggle_autostart(self, checked: bool):
         if checked:

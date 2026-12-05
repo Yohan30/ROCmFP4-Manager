@@ -1,0 +1,50 @@
+{% extends "base.html" %}
+{% set active = 'chat' %}
+{% block title %}Chat — ROCmFP4 Manager{% endblock %}
+
+{% block content %}
+<div class="instance-bar">
+  <span class="muted">Modèle :</span>
+  {% for inst in instances %}
+    <a class="chip {% if current and inst.id == current.id %}chip-active{% endif %}"
+       href="/chat?instance={{ inst.id }}"
+       title="{{ inst.name }} — port {{ inst.port }} — {{ inst.model or 'aucun modèle' }}">
+      {{ inst.label }} <span class="dot {% if inst.running %}dot-on{% endif %}"></span></a>
+  {% endfor %}
+</div>
+
+<section class="card chat-card">
+  <header class="card-head">
+    <span class="tile">💬</span><h2>Assistant</h2>
+    <span class="spacer"></span>
+    <button class="btn btn-small" id="chat-reset">Nouvelle conversation</button>
+  </header>
+
+  {% if current and current.running %}
+  <p class="muted chat-hint">
+    Le modèle peut consulter l'état des instances, lire et écrire des fichiers
+    du projet et exécuter des commandes shell (compilation, git, tests…).
+    {% if commands_allowed %}Chaque appel d'outil est affiché ci-dessous.
+    {% else %}<strong>Exécution de commandes désactivée</strong> dans les réglages.{% endif %}
+  </p>
+  <div class="chat-log" id="chat-log"></div>
+  <div class="chat-input-row">
+    <textarea class="input chat-input" id="chat-input" rows="3"
+              placeholder="Ex. : compile Infernix en mode release et dis-moi s'il y a des erreurs"></textarea>
+    <button class="btn btn-primary" id="chat-send">Envoyer</button>
+  </div>
+  <p class="field-help" id="chat-status"></p>
+  {% else %}
+  <p class="muted">Aucun moteur en marche sur cette instance : démarrez-la depuis
+    l'onglet <a class="link" href="/server?instance={{ current.id if current else '1' }}">Server</a>.</p>
+  {% endif %}
+</section>
+{% endblock %}
+
+{% block scripts %}
+<script>
+window.CHAT_INSTANCE = "{{ current.id if current else '' }}";
+window.CHAT_READY = {{ 'true' if (current and current.running) else 'false' }};
+</script>
+<script src="/static/chat.js"></script>
+{% endblock %}

@@ -6,8 +6,7 @@ from pathlib import Path
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel,
     QGroupBox, QTableWidget, QTableWidgetItem, QHeaderView,
-    QProgressBar, QLineEdit, QComboBox, QMessageBox,
-    QFileDialog, QCheckBox
+    QProgressBar, QLineEdit, QMessageBox, QCheckBox
 )
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QColor
@@ -29,6 +28,7 @@ class ModelsTab(QWidget):
         self.models_mgr = models_mgr
         self.config = config
         self._lmstudio_models = []
+        self._halogen_models = []
         self._setup_ui()
         self._connect_signals()
         self._refresh()
@@ -91,6 +91,10 @@ class ModelsTab(QWidget):
         # === Modèles installés + LM Studio (fusionnés) ===
         models_group = QGroupBox("📦 Models")
         models_layout = QVBoxLayout(models_group)
+
+        self.target_label = QLabel("🎯 Target: Instance 1")
+        self.target_label.setStyleSheet("font-size: 11px; color: #888;")
+        models_layout.addWidget(self.target_label)
 
         self.models_table = QTableWidget(0, 7)
         self.models_table.setHorizontalHeaderLabels(["Model", "File", "Size", "Type", "Source", "HF Page", "Actions"])
@@ -193,6 +197,10 @@ class ModelsTab(QWidget):
         self.scan_lmstudio_btn.clicked.connect(self._scan_lmstudio)
         self.import_all_lmstudio_btn.clicked.connect(self._import_all_lmstudio)
         self.models_mgr.add_listener(self._on_model_event_threadsafe)
+
+    def set_target_instance(self, instance_id: str):
+        """Met à jour le libellé de l'instance cible (modèle sélectionné)."""
+        self.target_label.setText(f"🎯 Target: Instance {instance_id}")
 
     # ID de la tâche de téléchargement en cours
     _current_dl_task_id: int = 0
@@ -324,6 +332,7 @@ class ModelsTab(QWidget):
     def _refresh(self):
         models = self.models_mgr.scan_models()
         installed_names = {m["name"] for m in models}
+        self._scan_halogen()
 
         # Grouper par dossier
         grouped = {}
@@ -350,6 +359,25 @@ class ModelsTab(QWidget):
                         "source": "lmstudio",
                     }
                     for m in lmstudio_not_imported
+                ]
+
+        # Ajouter les checkpoints Halogen (.hgn) non encore importés
+        if self._halogen_models:
+            halogen_not_imported = [
+                m for m in self._halogen_models
+                if m["name"] not in installed_names
+            ]
+            if halogen_not_imported:
+                grouped["🔥 Halogen"] = [
+                    {
+                        "name": m["name"],
+                        "path": m["path"],
+                        "size_gb": m["size_gb"],
+                        "is_mtp": False,
+                        "group": "🔥 Halogen",
+                        "source": "halogen",
+                    }
+                    for m in halogen_not_imported
                 ]
 
         # Aplatir
@@ -395,9 +423,7 @@ class ModelsTab(QWidget):
                 })
 
         self.models_table.setRowCount(len(rows))
-        last_row = 0
         for idx, r in enumerate(rows):
-            last_row = idx
             if r["is_header"]:
                 group_item = QTableWidgetItem(f"  {r['group']} ({r['count']} models)")
                 group_item.setFlags(group_item.flags() & ~Qt.ItemIsSelectable)
@@ -420,7 +446,14 @@ class ModelsTab(QWidget):
 
                 # Source
                 is_lmstudio = r.get("source") == "lmstudio"
-                source_item = QTableWidgetItem("LM Studio" if is_lmstudio else "HF")
+                is_halogen = r.get("source") == "halogen"
+                if is_halogen:
+                    src_label = "Halogen"
+                elif is_lmstudio:
+                    src_label = "LM Studio"
+                else:
+                    src_label = "HF"
+                source_item = QTableWidgetItem(src_label)
                 source_item.setTextAlignment(Qt.AlignCenter)
                 self.models_table.setItem(idx, 4, source_item)
 
@@ -429,7 +462,7 @@ class ModelsTab(QWidget):
                 if hf_url:
                     hf_btn = QPushButton("Open")
                     hf_btn.setFlat(True)
-                    hf_btn.setStyleSheet("QPushButton { border: none; background: transparent; color: #1a73e8; font-size: 12px; padding: 2px 6px; text-decoration: underline; } QPushButton:hover { color: #e94560; }")
+                    hf_btn.setStyleSheet("QPushButton { border: none; background: transparent; color: #22d3ee; font-size: 12px; padding: 2px 6px; text-decoration: underline; } QPushButton:hover { color: #a855f7; }")
                     _url = hf_url
                     hf_btn.clicked.connect(lambda checked, u=_url: self._open_url(u))
                     self.models_table.setCellWidget(idx, 5, hf_btn)
@@ -488,7 +521,6 @@ class ModelsTab(QWidget):
                 grouped[g] = []
             grouped[g].append(m)
 
-        group_idx = 0
         for g in sorted(grouped):
             flat_files.append(None)  # en-tête de groupe
             for m in grouped[g]:
@@ -642,7 +674,7 @@ class ModelsTab(QWidget):
                 if r.get("id"):
                     hf_btn = QPushButton("Open")
                     hf_btn.setFlat(True)
-                    hf_btn.setStyleSheet("QPushButton { border: none; background: transparent; color: #1a73e8; font-size: 12px; padding: 2px 6px; text-decoration: underline; } QPushButton:hover { color: #e94560; }")
+                    hf_btn.setStyleSheet("QPushButton { border: none; background: transparent; color: #22d3ee; font-size: 12px; padding: 2px 6px; text-decoration: underline; } QPushButton:hover { color: #a855f7; }")
                     _hf_id = r["id"]
                     hf_btn.clicked.connect(lambda checked, hf_id=_hf_id: self._open_hf_page(hf_id))
                     table.setCellWidget(local_i, 5, hf_btn)
@@ -723,7 +755,7 @@ class ModelsTab(QWidget):
         # Boîte de dialogue stylisée pour les fichiers
         from PySide6.QtWidgets import QDialog, QVBoxLayout, QHBoxLayout, \
             QTableWidget, QTableWidgetItem, QHeaderView, QPushButton, QLabel, QFrame
-        from PySide6.QtGui import QColor, QFont
+        from PySide6.QtGui import QColor
         from PySide6.QtCore import Qt
         import re
 
@@ -921,7 +953,31 @@ class ModelsTab(QWidget):
         lmstudio_path = Path.home() / ".lmstudio" / "models"
         models = self.models_mgr.scan_lmstudio(lmstudio_path)
         self._lmstudio_models = models
+        self._scan_halogen()
         self._refresh()
+
+    def _scan_halogen(self):
+        """Liste les checkpoints Halogen (.hgn) du dossier par défaut.
+
+        Le conteneur halogen-flash-server lit ses poids depuis le volume
+        monté ; on expose ici le dossier de poids (``~/models/halogen``)
+        pour permettre au manager de détecter et sélectionner un checkpoint.
+        """
+        cfg = self.config
+        models = []
+        weight_dir = cfg.HALOGEN_WEIGHT_DIR
+        if weight_dir.is_dir():
+            base = [f for f in weight_dir.iterdir()
+                    if f.is_file() and f.suffix.lower() == ".hgn"
+                    and ".overlay" not in f.name.lower()]
+            for f in sorted(base):
+                models.append({
+                    "name": f.name,
+                    "path": str(f),
+                    "size_gb": round(f.stat().st_size / (1024 ** 3), 2),
+                    "source": "halogen",
+                })
+        self._halogen_models = models
 
     def _import_single(self, path: str):
         use_symlink = self.use_symlink_check.isChecked()

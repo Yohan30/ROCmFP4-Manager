@@ -1,0 +1,87 @@
+{% extends "base.html" %}
+{% set active = 'config' %}
+{% block title %}Configuration — ROCmFP4 Manager{% endblock %}
+
+{% block content %}
+<div class="instance-bar">
+  <span class="muted">Instance :</span>
+  {% for inst in instances %}
+    <a class="chip {% if current and inst.id == current.id %}chip-active{% endif %}"
+       href="/config?instance={{ inst.id }}"
+       title="{{ inst.name }} — port {{ inst.port }} — {{ inst.model or 'aucun modèle' }}">
+      {{ inst.label }}</a>
+  {% endfor %}
+  <button class="btn btn-small" id="add-instance" title="Créer une nouvelle instance">+ Instance</button>
+</div>
+
+{% if model_path %}
+<section class="card">
+  <header class="card-head">
+    <span class="tile">🧩</span><h2>Modèle chargé</h2>
+    <span class="spacer"></span>
+    <a class="btn btn-small" href="/models?instance={{ current.id }}">Changer de modèle…</a>
+  </header>
+  <p class="mono">{{ model_path }}</p>
+  <p class="muted">Nom affiché : <strong>{{ display }}</strong></p>
+</section>
+
+{% for section_name, rows in groups %}
+<section class="card">
+  <header class="card-head"><span class="tile">⚙️</span><h2>{{ section_name }}</h2></header>
+  <div class="form-grid">
+    {% for field in rows %}
+      {% set key = field[0] %}
+      {% set label = field[1] %}
+      {% set kind = field[2] %}
+      {% set options = field[4] %}
+      {% set help = field[5] %}
+      <label class="field">
+        <span class="field-label">{{ label }}</span>
+        {% if kind == 'select' %}
+          <select class="input" name="{{ key }}">
+            {% for value, text in options %}
+              <option value="{{ value }}"
+                {% if values.get(key)|string == value|string %}selected{% endif %}>{{ text }}</option>
+            {% endfor %}
+          </select>
+        {% elif kind == 'bool' %}
+          <input type="checkbox" name="{{ key }}" {% if values.get(key) %}checked{% endif %}>
+        {% elif kind == 'int' %}
+          <input class="input" type="number" name="{{ key }}" value="{{ values.get(key, '') }}">
+        {% elif kind == 'float' %}
+          <input class="input" type="number" step="0.01" name="{{ key }}"
+                 value="{{ values.get(key, '') }}">
+        {% elif kind == 'password' %}
+          <input class="input" type="password" name="{{ key }}" value=""
+                 placeholder="{% if values.get(key ~ '_set') %}déjà défini{% else %}non défini{% endif %}">
+        {% else %}
+          <input class="input" type="text" name="{{ key }}" value="{{ values.get(key, '') }}">
+        {% endif %}
+        <span class="field-help">{{ help }}</span>
+      </label>
+    {% endfor %}
+  </div>
+</section>
+{% endfor %}
+
+<section class="card">
+  <div class="row">
+    <button class="btn btn-primary" id="config-save">Enregistrer</button>
+    <span class="muted" id="config-feedback"></span>
+  </div>
+</section>
+{% else %}
+<section class="card">
+  <header class="card-head"><span class="tile">🧩</span><h2>Aucun modèle</h2></header>
+  <p class="muted">Cette instance n'a pas de modèle sélectionné.</p>
+  <a class="btn btn-primary" href="/models?instance={{ current.id }}">Choisir un modèle</a>
+</section>
+{% endif %}
+{% endblock %}
+
+{% block scripts %}
+<script>
+window.CONFIG_PATH = "{{ model_path }}";
+</script>
+<script src="/static/config.js"></script>
+{% endblock %}

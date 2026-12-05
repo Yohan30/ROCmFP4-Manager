@@ -1,15 +1,13 @@
 """Onglet ROCmFPX : installation, compilation et mises à jour (multi-profils)."""
 
-import os
 import shutil
-from pathlib import Path
 
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel,
     QGroupBox, QPlainTextEdit, QProgressBar, QMessageBox, QGridLayout,
     QComboBox
 )
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import Signal
 from PySide6.QtGui import QFont
 
 from src.core.rocmfpx_manager import ROCmFPXManager
@@ -315,7 +313,7 @@ class ROCmFPXTab(QWidget):
         if event == "clone_start":
             self.log_output.appendPlainText("📦 Cloning started...")
         elif event == "clone_done":
-            self.log_output.appendPlainText(f"✅ " + _("clone_done") + f" (commit: {data.get('commit', '?')})")
+            self.log_output.appendPlainText("✅ " + _("clone_done") + f" (commit: {data.get('commit', '?')})")
             self.progress_bar.setRange(0, 100)
             self.progress_bar.setVisible(False)
             self.progress_label.setVisible(False)

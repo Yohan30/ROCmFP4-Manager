@@ -2,6 +2,8 @@
   "rocmfpx_path": "",
   "rocmfpx_active_profile": "charlie-main",
   "bailing_format": false,
+  "vision_image_max_side": 1024,
+  "vision_image_quality": 85,
   "rocmfpx_profiles": {
     "charlie-main": {
       "repo_url": "https://github.com/charlie12345/ROCmFPX.git",
@@ -23,13 +25,101 @@
       "build_script": "scripts/build-strix-rocmfp4-mtp.sh",
       "build_dir": "build-strix-rocmfp4",
       "label": "ROCmFPX v2 (Laguna DFlash fixes)"
+    },
+    "rocm-lean": {
+      "repo_url": "https://github.com/charlie12345/ROCmFPX.git",
+      "branch": "main",
+      "build_dir": "build-strix-rocmfp4-lean",
+      "label": "ROCm Lean (HIP-only, Laguna optimized)",
+      "cmake_flags": [
+        "-DGGML_HIP=ON",
+        "-DGPU_TARGETS=gfx1151",
+        "-DGGML_HIP_ROCWMMA_FATTN=ON",
+        "-DGGML_HIP_NO_VMM=ON",
+        "-DGGML_HIP_MMQ_MFMA=ON",
+        "-DCMAKE_BUILD_TYPE=Release",
+        "-DGGML_VULKAN=OFF",
+        "-DLLAMA_BUILD_WEBUI=OFF"
+      ],
+      "cmake_build_jobs": 4
+    },
+    "muse-glimmer": {
+      "repo_url": "https://github.com/charlie12345/ROCmFPX.git",
+      "branch": "main",
+      "build_script": "scripts/build-strix-rocmfp4-mtp.sh",
+      "build_dir": "build-muse-rocmfpx",
+      "label": "Muse Glimmer (ROCmFP4/FP8 + DFlash)"
+    },
+    "q38rocm": {
+      "repo_url": "https://github.com/julianmb/q38rocm.git",
+      "branch": "main",
+      "build_script": "build_engine.sh",
+      "build_dir": "engine",
+      "label": "q38rocm (Qwen 3.8 27B ROCmFP4_FAST)"
+    },
+    "qwen4exp": {
+      "repo_url": "https://github.com/LaurentZuijdwijk/llama.cpp.git",
+      "branch": "vulkan/qwen4exp-rocmfpx",
+      "build_dir": "build",
+      "label": "qwen4exp (ROCmFP4-FAST Vulkan)"
+    },
+    "dflash-ds4": {
+      "repo_url": "https://github.com/GeometricAGI/geo-lucebox.git",
+      "branch": "feat/qtype106-down-surface",
+      "build_dir": "server/build",
+      "binary": "dflash_server",
+      "bin_subdir": "",
+      "label": "DFlash (DeepSeek V4 ROCmFP3 HIP)",
+      "cmake_flags": [
+        "-S", "server",
+        "-DCMAKE_BUILD_TYPE=Release",
+        "-DDFLASH27B_GPU_BACKEND=hip",
+        "-DDFLASH27B_HIP_ARCHITECTURES=gfx1151",
+        "-DDFLASH27B_TESTS=OFF",
+        "-DCMAKE_EXE_LINKER_FLAGS=-no-pie"
+      ],
+      "cmake_build_target": "dflash_server",
+      "cmake_build_jobs": 16
     }
   },
+  "instances": {
+    "1": {
+      "name": "Instance 1",
+      "port": 1412,
+      "host": "127.0.0.1",
+      "api_key": "",
+      "api_key_enabled": false,
+      "api_mode": "chat_completions",
+      "last_model": "",
+      "last_mtp_model": "",
+      "last_mmproj_model": "",
+      "last_draft_model": "",
+      "chat_template": "",
+      "active": false
+    },
+    "2": {
+      "name": "Instance 2",
+      "port": 1414,
+      "host": "127.0.0.1",
+      "api_key": "",
+      "api_key_enabled": false,
+      "api_mode": "chat_completions",
+      "last_model": "",
+      "last_mtp_model": "",
+      "last_mmproj_model": "",
+      "last_draft_model": "",
+      "chat_template": "",
+      "active": false
+    }
+  },
+  "memory_guard_enabled": true,
+  "memory_guard_mb": 4096,
   "models_path": "~/models/rocmfp4",
   "lmstudio_path": "~/.lmstudio/models",
   "port": 1412,
   "host": "127.0.0.1",
   "backend": "Vulkan0",
+  "default_device": "Vulkan1",
   "context_size": 32768,
   "batch_size": 2048,
   "ubatch_size": 1024,

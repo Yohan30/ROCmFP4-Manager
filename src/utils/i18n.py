@@ -194,6 +194,17 @@ class I18n:
             "autostart_toggle": {"en": "Auto-start", "fr": "Auto-démarrage"},
             "autostart_enabled": {"en": "Auto-start: enabled", "fr": "Auto-démarrage: activé"},
             "autostart_disabled": {"en": "Auto-start: disabled", "fr": "Auto-démarrage: désactivé"},
+            "instance_autostart": {"en": "Start with the app", "fr": "Démarrage automatique"},
+            "instance_autostart_tip": {
+                "en": "Start this instance automatically when ROCmFP4 Manager launches\n"
+                      "(combined with auto-start at login, the instance is ready after boot).\n"
+                      "Instances sharing the same port cannot run together.",
+                "fr": "Démarre cette instance automatiquement au lancement de ROCmFP4 Manager\n"
+                      "(combiné avec l'auto-démarrage à l'ouverture de session, l'instance est prête après le boot).\n"
+                      "Les instances partageant le même port ne peuvent pas tourner ensemble.",
+            },
+            "settings_install_autostart": {"en": "Enable startup at login", "fr": "Activer au démarrage de la session"},
+            "settings_uninstall_autostart": {"en": "Disable startup at login", "fr": "Désactiver au démarrage" },
 
             # --- Build ---
             "deps_install": {"en": "Installing dependencies...", "fr": "Installation des dépendances..."},
@@ -205,6 +216,58 @@ class I18n:
             "build_failed": {"en": "Build failed", "fr": "Build échoué"},
             "update_available": {"en": "An update is available.", "fr": "Une mise à jour est disponible."},
             "up_to_date": {"en": "ROCmFPX is up to date", "fr": "ROCmFPX est à jour"},
+            # --- Clés API multiples ---
+            "api_keys_tab": {"en": "API keys", "fr": "API keys"},
+            "api_keys_access": {"en": "Multi-key access", "fr": "Accès multi-clés"},
+            "api_keys_enable": {
+                "en": "Enable named API keys (global to every server)",
+                "fr": "Activer les clés API nommées (globales à tous les serveurs)"},
+            "api_keys_hint": {
+                "en": "Keys are checked by the Responses adapter on the server port + 1 "
+                      "(1413 by default) and are valid for every model: switching model never "
+                      "requires a new key. /health stays open. The engine's own port keeps its "
+                      "single internal key.",
+                "fr": "Les clés sont vérifiées par l'adaptateur Responses, sur le port du serveur "
+                      "+ 1 (1413 par défaut), et valables pour tous les modèles : changer de "
+                      "modèle ne demande jamais de régénérer une clé. /health reste libre. Le "
+                      "port du moteur garde sa clé interne unique."},
+            "api_keys_list": {"en": "Keys", "fr": "Clés"},
+            "api_keys_col_name": {"en": "Name", "fr": "Nom"},
+            "api_keys_col_key": {"en": "Key", "fr": "Clé"},
+            "api_keys_col_created": {"en": "Created", "fr": "Créée"},
+            "api_keys_col_state": {"en": "State", "fr": "État"},
+            "api_keys_col_used": {"en": "Used", "fr": "Utilisée"},
+            "api_keys_new": {"en": "New key", "fr": "Nouvelle clé"},
+            "api_keys_reveal": {"en": "Show", "fr": "Afficher"},
+            "api_keys_copy": {"en": "Copy", "fr": "Copier"},
+            "api_keys_rename": {"en": "Rename", "fr": "Renommer"},
+            "api_keys_disable": {"en": "Enable / disable", "fr": "Activer / désactiver"},
+            "api_keys_delete": {"en": "Delete", "fr": "Supprimer"},
+            "api_keys_state_on": {"en": "active", "fr": "active"},
+            "api_keys_state_off": {"en": "revoked", "fr": "révoquée"},
+            "api_keys_never": {"en": "never", "fr": "jamais"},
+            "api_keys_used_this_session": {"en": "this session", "fr": "cette session"},
+            "api_keys_name_prompt": {"en": "Key name (client or device):",
+                                     "fr": "Nom de la clé (client ou appareil) :"},
+            "api_keys_created_msg": {
+                "en": "Key '{name}' created:\n\n{key}\n\nCopy it now: it stays readable in the tab.",
+                "fr": "Clé « {name} » créée :\n\n{key}\n\nCopiez-la : elle reste lisible dans l'onglet."},
+            "api_keys_delete_confirm": {"en": "Delete key '{name}'?",
+                                        "fr": "Supprimer la clé « {name} » ?"},
+            "api_keys_active_count": {"en": "{count} active of {total} keys",
+                                      "fr": "{count} active(s) sur {total} clé(s)"},
+            "api_keys_access_card": {"en": "API access", "fr": "Accès aux API"},
+            "api_keys_url_label": {"en": "Base URL (port + 1):",
+                                   "fr": "URL d'accès (port + 1) :"},
+            "api_keys_copied": {"en": "Copied ✓", "fr": "Copié ✓"},
+            "api_keys_created_title": {"en": "Key created", "fr": "Clé créée"},
+            "api_keys_created_note": {
+                "en": "Key '{name}' is ready. In your client, set the base URL below and this "
+                      "key as the bearer token (or x-api-key header). It keeps working whatever "
+                      "model is loaded.",
+                "fr": "La clé « {name} » est prête. Dans ton client, mets l'URL ci-dessous comme "
+                      "adresse de base et cette clé en bearer token (ou en en-tête x-api-key). "
+                      "Elle reste valable quel que soit le modèle chargé."},
         }
 
 

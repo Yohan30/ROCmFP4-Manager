@@ -22,6 +22,10 @@ echo ""
 DDG_PID=$!
 echo "🔍 DuckDuckGo Search lancé (PID $DDG_PID) sur le port 8082"
 
+# Données hors du paquet Python : `pip install -U open-webui` supprime
+# site-packages et détruisait la base (comptes, chats, notes).
+export DATA_DIR="$HOME/.local/share/openwebui/data"
+
 # Active le handler SSE qui utilise iter_chunks() (sans limite de ligne)
 # au lieu de readline() (limité à 128 Ko par aiohttp). Une valeur haute
 # (2 Mo) évite que les events response.completed volumineux soient tronqués.
