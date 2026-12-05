@@ -33,3 +33,9 @@ settings.json
 # ROCmFPX
 ROCMFPX/
 build-strix-rocmfp4/
+
+# Artefacts locaux de test / debug (ne pas versionner)
+os
+assets/_test_*
+backups/
+profiles/
